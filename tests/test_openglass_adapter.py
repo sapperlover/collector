@@ -1,17 +1,52 @@
 import asyncio
 import base64
+import os
+from pathlib import Path
 import struct
+import sys
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from esp32_collector.collector import Settings, create_app as create_collector
-from esp32_collector.openglass_adapter import AudioTimeline, create_app as create_adapter
+from esp32_collector.openglass_adapter import AudioTimeline, create_app as create_adapter, main
 from esp32_collector.protocol import AudioFrame, decode_packet
 
 
 JPEG = b"\xff\xd8mock jpeg\xff\xd9"
+
+
+class OpenGlassCliTests(unittest.TestCase):
+    def test_piper_runtime_and_model_can_use_custom_paths(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            runtime = home / "custom runtime"
+            runtime.mkdir()
+            (runtime / "text_microphone.py").write_text(
+                "class PiperSynthesizer:\n"
+                "    def __init__(self, path):\n"
+                "        self.__class__.model_path = path\n",
+                encoding="utf-8",
+            )
+            args = ["esp32-openglass", "--openglass-runtime", "~/custom runtime",
+                    "--piper-model", "~/custom voice.onnx"]
+            with (
+                patch.dict(os.environ, HOME=str(home), USERPROFILE=str(home)),
+                patch.dict(sys.modules),
+                patch.object(sys, "argv", args),
+                patch.object(sys, "path", sys.path.copy()),
+                patch("esp32_collector.openglass_adapter.logging.basicConfig"),
+                patch("esp32_collector.openglass_adapter.web.run_app") as run_app,
+            ):
+                sys.modules.pop("text_microphone", None)
+                main()
+                module = sys.modules["text_microphone"]
+                self.assertEqual(Path(module.__file__), runtime / "text_microphone.py")
+                self.assertEqual(module.PiperSynthesizer.model_path, home / "custom voice.onnx")
+                self.assertEqual(run_app.call_args.kwargs["port"], 8141)
 
 
 class OpenGlassAdapterTests(unittest.IsolatedAsyncioTestCase):

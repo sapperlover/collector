@@ -598,20 +598,27 @@ def main():
     parser.add_argument("--gateway-ca", type=Path, help="Certificate for the local self-signed Gateway")
     parser.add_argument("--prompt", default=DEFAULT_PROMPT)
     parser.add_argument("--piper-model", type=Path, help="Enable text input using the native OpenGlass text microphone")
+    parser.add_argument("--openglass-runtime", type=Path, help="Directory containing text_microphone.py for Piper")
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8141)
     args = parser.parse_args()
     gateway = URL(args.gateway)
     if gateway.scheme not in ("ws", "wss") or not gateway.host or not 1 <= args.port <= 65535:
         parser.error("Invalid Gateway WebSocket URL or listener port")
-    gateway_ssl = ssl.create_default_context(cafile=str(args.gateway_ca)) if args.gateway_ca else True
+    gateway_ssl = ssl.create_default_context(cafile=str(args.gateway_ca.expanduser())) if args.gateway_ca else True
     synthesize = None
     if args.piper_model:
+        if args.openglass_runtime is not None:
+            runtime = args.openglass_runtime.expanduser().resolve()
+            if not (runtime / "text_microphone.py").is_file():
+                parser.error("--openglass-runtime must contain text_microphone.py")
+            sys.path.insert(0, str(runtime))
         try:
             from text_microphone import PiperSynthesizer
-        except ImportError:
-            parser.error("--piper-model requires OpenGlass/runtime/openglass_omni on PYTHONPATH and Piper dependencies")
-        piper = PiperSynthesizer(args.piper_model)
+        except ImportError as error:
+            parser.error(f"--piper-model requires text_microphone.py via --openglass-runtime or PYTHONPATH "
+                         f"and its Piper dependencies ({error})")
+        piper = PiperSynthesizer(args.piper_model.expanduser())
         lock = Lock()
 
         def synthesize(text):

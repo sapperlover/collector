@@ -643,7 +643,7 @@ def main() -> None:
         max_frame_bytes=args.max_frame_bytes,
         send_timeout=args.send_timeout,
         publish_url=args.publish_url,
-        events_log=args.events_log,
+        events_log=args.events_log.expanduser() if args.events_log else None,
         audio_url=args.audio_url,
         replay_path=replay_path,
     )

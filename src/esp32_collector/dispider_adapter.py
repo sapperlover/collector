@@ -101,16 +101,18 @@ def main():
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8139)
     args = parser.parse_args()
-    if not (args.repo / "dispider" / "streaming").is_dir():
+    repo = args.repo.expanduser().resolve()
+    checkpoint = args.model.expanduser()
+    if not (repo / "dispider" / "streaming").is_dir():
         parser.error("--repo must include Dispider's streaming package")
-    if not args.model.is_dir() or not args.prompt.strip():
+    if not checkpoint.is_dir() or not args.prompt.strip():
         parser.error("--model must be a local directory and --prompt must be nonempty")
     if args.max_windows < 1 or not 1 <= args.port <= 65535:
         parser.error("--max-windows must be positive and --port must be between 1 and 65535")
-    sys.path.insert(0, str(args.repo.resolve()))
+    sys.path.insert(0, str(repo))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    LOGGER.info("Loading Dispider from %s on %s", args.repo, args.device)
-    model = load_model(args.model, args.prompt, args.device, args.window_seconds, args.decision_kv_cache == "auto")
+    LOGGER.info("Loading Dispider from %s on %s", repo, args.device)
+    model = load_model(checkpoint, args.prompt, args.device, args.window_seconds, args.decision_kv_cache == "auto")
     web.run_app(create_app(model, max_windows=args.max_windows), host=args.bind, port=args.port, access_log=None)
 
 

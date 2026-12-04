@@ -189,20 +189,22 @@ def main() -> None:
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8140)
     args = parser.parse_args()
-    if not (args.repo / "mmassist" / "eval" / "runners" / "stream_inference.py").is_file():
+    repo = args.repo.expanduser().resolve()
+    checkpoint = args.model.expanduser()
+    if not (repo / "mmassist" / "eval" / "runners" / "stream_inference.py").is_file():
         parser.error("--repo must include ProAssist's streaming inference runner")
-    if not (args.model / "config.json").is_file() or not args.prompt.strip():
+    if not (checkpoint / "config.json").is_file() or not args.prompt.strip():
         parser.error("--model must include config.json and --prompt must be nonempty")
     if not 0 <= args.not_talk_threshold <= 1:
         parser.error("--not-talk-threshold must be between 0 and 1")
     if not 0 < args.max_new_tokens < args.context_tokens or not 1 <= args.port <= 65535:
         parser.error("Invalid token budget or port")
 
-    sys.path.insert(0, str(args.repo.resolve()))
+    sys.path.insert(0, str(repo))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     LOGGER.info("Loading ProAssist %s on %s", "vision encoder" if args.vision_check else "I5", args.device)
     model = load_model(
-        args.model, device=args.device, vision_check=args.vision_check, fps=args.fps,
+        checkpoint, device=args.device, vision_check=args.vision_check, fps=args.fps,
         prompt=args.prompt.strip(), threshold=args.not_talk_threshold,
         max_new_tokens=args.max_new_tokens, context_tokens=args.context_tokens,
     )
