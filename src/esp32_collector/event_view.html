@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模型回接</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { max-width: 58rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
+  h1 { margin-bottom: .25rem; }
+  li { margin-bottom: .65rem; overflow-wrap: anywhere; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  td, th { text-align: left; padding: .4rem .6rem; border-bottom: 1px solid GrayText; }
+  .scroll { overflow-x: auto; }
+  form { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; }
+  label { display: grid; flex: 1 1 16rem; }
+  input, button { font: inherit; padding: .4rem .55rem; }
+</style>
+<h1>模型回接</h1>
+<p id="connection" role="status">正在连接本机回接器</p>
+<form id="input">
+  <label>文字输入<input name="text" required maxlength="1000" autocomplete="off"></label>
+  <button type="submit">发送</button>
+  <button type="button" id="play">播放模型语音</button>
+</form>
+<p id="input-state" role="status"></p>
+<h2>提醒与状态</h2>
+<p id="empty">等待模型事件</p>
+<ul id="events" aria-live="polite"></ul>
+<h2>测量摘要</h2>
+<p id="counts"></p>
+<div class="scroll">
+  <table>
+    <thead>
+      <tr><th>链路 / 会话</th><th>阶段</th><th>指标</th><th>样本</th><th>最新</th><th>P50</th><th>P95</th></tr>
+    </thead>
+    <tbody id="metrics"></tbody>
+  </table>
+</div>
+<script>
+  const connection = document.querySelector("#connection");
+  const eventList = document.querySelector("#events");
+  const table = document.querySelector("#metrics");
+  const counts = document.querySelector("#counts");
+  const number = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 3 });
+  const input = document.querySelector("#input");
+  const inputState = document.querySelector("#input-state");
+  const play = document.querySelector("#play");
+  let pendingId;
+  let audioSocket;
+  let audioContext;
+
+  input.addEventListener("submit", async event => {
+    event.preventDefault();
+    const requestId = crypto.randomUUID();
+    pendingId = requestId;
+    inputState.textContent = "正在发送";
+    const text = input.elements.text.value.trim();
+    const submit = input.querySelector('button[type="submit"]');
+    submit.disabled = true;
+    try {
+      const response = await fetch("./input", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ request_id: requestId, text }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      if (pendingId === requestId) inputState.textContent = "已排队，等待模型接收";
+      input.reset();
+    } catch (error) {
+      inputState.textContent = error.message;
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
+  play.addEventListener("click", async () => {
+    if (audioSocket) {
+      audioSocket.close();
+      return;
+    }
+    try {
+      const context = new AudioContext();
+      audioContext = context;
+      await context.resume();
+      const endpoint = new URL("./audio", location.href);
+      endpoint.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+      const socket = new WebSocket(endpoint);
+      socket.binaryType = "arraybuffer";
+      audioSocket = socket;
+      play.textContent = "停止播放";
+      let nextStart = 0;
+      socket.addEventListener("message", ({ data }) => {
+        const packet = new DataView(data);
+        const start = 4 + packet.getUint32(0);
+        const sampleCount = (packet.byteLength - start) / 4;
+        if (sampleCount <= 0 || !Number.isInteger(sampleCount)) return;
+        const audio = context.createBuffer(1, sampleCount, 24000);
+        const samples = audio.getChannelData(0);
+        for (let i = 0; i < samples.length; i++) samples[i] = packet.getFloat32(start + i * 4, true);
+        const source = context.createBufferSource();
+        source.buffer = audio;
+        source.connect(context.destination);
+        nextStart = Math.max(nextStart, context.currentTime + 0.06);
+        if (nextStart - context.currentTime > 4) return;
+        source.start(nextStart);
+        nextStart += audio.duration;
+      });
+      socket.addEventListener("close", () => {
+        audioSocket = null;
+        audioContext = null;
+        void context.close();
+        play.textContent = "播放模型语音";
+      });
+    } catch (error) {
+      if (audioContext) await audioContext.close();
+      audioContext = null;
+      inputState.textContent = error.message;
+    }
+  });
+
+  function connect() {
+    const endpoint = new URL("./events?metrics=0", window.location.href);
+    endpoint.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    const socket = new WebSocket(endpoint);
+    socket.addEventListener("open", () => { connection.textContent = "本机回接器已连接"; });
+    socket.addEventListener("close", () => {
+      connection.textContent = "连接断开，正在重连";
+      setTimeout(connect, 1000);
+    });
+    socket.addEventListener("message", ({ data }) => {
+      const event = JSON.parse(data);
+      if (event.type === "status" && ["chunk_processed", "first_text", "answer_complete"].includes(event.payload.state)) return;
+      const detail = event.type === "message" ? event.payload.text :
+        [event.payload.state, event.payload.detail].filter(Boolean).join(" · ");
+      if (pendingId && event.payload.request_id === pendingId) {
+        inputState.textContent = event.payload.state === "input_applied" ? "模型已接收" : detail;
+        pendingId = undefined;
+      }
+      const frame = event.frame_id ?? event.frame_end_id;
+      const label = frame === undefined ? event.pipeline_id : event.pipeline_id + " · 帧 " + frame;
+      const row = document.createElement("li");
+      row.textContent = label + " · " + detail;
+      document.querySelector("#empty").hidden = true;
+      eventList.prepend(row);
+      if (eventList.children.length > 50) eventList.lastElementChild.remove();
+    });
+  }
+
+  async function refresh() {
+    try {
+      const response = await fetch("./event-summary", { cache: "no-store" });
+      if (!response.ok) throw new Error(response.statusText);
+      const summary = await response.json();
+      counts.textContent = [
+        "已接收 " + summary.accepted,
+        "格式错误 " + summary.invalid,
+        "接收丢弃 " + summary.ingest_dropped,
+        "订阅丢弃 " + summary.subscriber_dropped,
+        "日志丢弃 " + summary.log_dropped,
+        "日志写入失败 " + summary.log_errors,
+      ].join(" · ");
+      table.replaceChildren(...summary.metrics.map(metric => {
+        const row = document.createElement("tr");
+        for (const value of [
+          metric.pipeline_id + " / " + metric.session_id, metric.stage,
+          metric.name + " (" + metric.unit + ")", metric.samples,
+          number.format(metric.latest), number.format(metric.p50), number.format(metric.p95),
+        ]) {
+          const cell = document.createElement("td");
+          cell.textContent = value;
+          row.append(cell);
+        }
+        return row;
+      }));
+    } catch {
+      counts.textContent = "暂时无法读取测量摘要";
+    } finally {
+      setTimeout(refresh, 2000);
+    }
+  }
+
+  connect();
+  refresh();
+</script>
+</html>

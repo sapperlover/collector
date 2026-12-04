@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "esp32-collector"
+version = "0.1.0"
+description = "Collect ESP32 JPEG frames and receive model events over WebSocket"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["aiohttp>=3.10,<4"]
+
+[project.optional-dependencies]
+dispider = ["Pillow>=9"]
+replay = ["av>=14", "Pillow>=9"]
+
+[project.scripts]
+esp32-collector = "esp32_collector.collector:main"
+esp32-dispider = "esp32_collector.dispider_adapter:main"
+esp32-proassist = "esp32_collector.proassist_adapter:main"
+esp32-openglass = "esp32_collector.openglass_adapter:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+esp32_collector = ["event_view.html"]
