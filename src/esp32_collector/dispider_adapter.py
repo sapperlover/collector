@@ -47,6 +47,15 @@ def load_model(checkpoint: Path, prompt: str, device: str, window_seconds: float
             self.selected_frames = None
             started = perf_counter()
             answers = self.session.push_frames((frame,), (timestamp_s,))
+            return self.window_result(answers, started)
+
+        @torch.inference_mode()
+        def flush(self):
+            self.selected_frames = None
+            started = perf_counter()
+            return self.window_result(self.session.flush(), started)
+
+        def window_result(self, answers, started):
             if self.selected_frames is None:
                 return None
             decision = self.decisions[-1]
@@ -62,6 +71,9 @@ def load_model(checkpoint: Path, prompt: str, device: str, window_seconds: float
     class SessionModel:
         def push(self, frame, timestamp_s):
             return adapter.push(frame, timestamp_s)
+
+        def flush(self):
+            return adapter.flush()
 
         def reset(self):
             adapter.session.reset()
@@ -85,7 +97,7 @@ def create_app(model: Model, *, max_windows: int = 16) -> web.Application:
         count_field="windows",
         score_name="decision_score",
         score_unit="score",
-        max_steps=max_windows,
+        max_steps=max_windows or None,
     )
 
 
@@ -96,7 +108,7 @@ def main():
     parser.add_argument("--prompt", required=True, help="Instruction monitored for each video session")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--window-seconds", type=positive_float, default=16.0)
-    parser.add_argument("--max-windows", type=int, default=16, help="Reset stream history after this many windows")
+    parser.add_argument("--max-windows", type=int, default=16, help="Reset after this many windows (0 disables resets)")
     parser.add_argument("--decision-kv-cache", choices=("auto", "off"), default="auto")
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8139)
@@ -107,8 +119,8 @@ def main():
         parser.error("--repo must include Dispider's streaming package")
     if not checkpoint.is_dir() or not args.prompt.strip():
         parser.error("--model must be a local directory and --prompt must be nonempty")
-    if args.max_windows < 1 or not 1 <= args.port <= 65535:
-        parser.error("--max-windows must be positive and --port must be between 1 and 65535")
+    if args.max_windows < 0 or not 1 <= args.port <= 65535:
+        parser.error("--max-windows must be nonnegative and --port must be between 1 and 65535")
     sys.path.insert(0, str(repo))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     LOGGER.info("Loading Dispider from %s on %s", repo, args.device)

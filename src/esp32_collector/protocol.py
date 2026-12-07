@@ -96,6 +96,19 @@ def encode_audio(stream_id: str, sequence: int, timestamp_ns: int, pcm: bytes, *
     }, pcm)
 
 
+def encode_stream_end(stream_id: str) -> str:
+    return json.dumps({"version": VERSION, "type": "input.end", "stream_id": stream_id})
+
+
+def decode_input(raw: str) -> dict:
+    if len(raw.encode("utf-8")) > MAX_INPUT_BYTES:
+        raise ValueError("Text input exceeds message size limit")
+    event = json.loads(raw)
+    if not isinstance(event, dict) or type(event.get("version")) is not int or event["version"] != VERSION:
+        raise ValueError("Unsupported input format")
+    return event
+
+
 @dataclass(frozen=True)
 class TextInput:
     stream_id: str
@@ -110,11 +123,11 @@ class TextInput:
 
     @classmethod
     def from_message(cls, raw: str):
-        if len(raw.encode("utf-8")) > MAX_INPUT_BYTES:
-            raise ValueError("Text input exceeds message size limit")
-        event = json.loads(raw)
-        if (not isinstance(event, dict) or type(event.get("version")) is not int
-                or event["version"] != VERSION or event.get("type") != "input.text"):
+        return cls.from_event(decode_input(raw))
+
+    @classmethod
+    def from_event(cls, event: dict):
+        if event.get("type") != "input.text":
             raise ValueError("Unsupported text input")
         payload, request_id = event.get("payload"), event.get("request_id")
         if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 128:

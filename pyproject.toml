@@ -13,12 +13,14 @@ dependencies = ["aiohttp>=3.10,<4"]
 [project.optional-dependencies]
 dispider = ["Pillow>=9"]
 replay = ["av>=14", "Pillow>=9"]
+evaluation = ["av>=14", "Pillow>=9", "pyarrow>=18"]
 
 [project.scripts]
 esp32-collector = "esp32_collector.collector:main"
 esp32-dispider = "esp32_collector.dispider_adapter:main"
 esp32-proassist = "esp32_collector.proassist_adapter:main"
 esp32-openglass = "esp32_collector.openglass_adapter:main"
+esp32-eval = "esp32_collector.evaluation:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

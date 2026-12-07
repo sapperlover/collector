@@ -7,13 +7,39 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from esp32_collector.collector import Settings, create_app as create_collector
 from esp32_collector.dispider_adapter import FRAME_BUFFER, Window, create_app as create_adapter
-from esp32_collector.protocol import encode_frame
+from esp32_collector.protocol import TextInput, encode_frame, encode_stream_end
 
 
 JPEG = b"\xff\xd8mock jpeg\xff\xd9"
 
 
 class DispiderAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_replay_end_flushes_partial_window_and_returns_request_id(self):
+        class Model:
+            def set_prompt(self, text):
+                self.prompt = text
+
+            def push(self, frame, timestamp_s):
+                self.frame_id = frame.frame_id
+
+            def flush(self):
+                return Window(self.frame_id, self.frame_id, 0, 0.5, True, 1.0, self.prompt)
+
+            def reset(self):
+                pass
+
+        async with TestClient(TestServer(create_adapter(Model(), max_windows=0))) as client:
+            async with client.ws_connect("/ingest") as socket:
+                await socket.send_str(TextInput("stream", "question", "A").encode())
+                await socket.send_bytes(encode_frame("stream", 1, 0, None, JPEG))
+                await socket.send_str(encode_stream_end("stream"))
+                events = [await socket.receive_json(timeout=2) for _ in range(7)]
+                answer = events[-2]
+                self.assertEqual(answer["type"], "message")
+                self.assertEqual(answer["payload"]["text"], "A")
+                self.assertEqual(answer["payload"]["request_id"], "question")
+                self.assertEqual(events[-1]["payload"]["state"], "stream_finished")
+
     async def test_camera_frames_round_trip_to_return_events(self):
         gate = asyncio.Event()
 

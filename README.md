@@ -97,6 +97,35 @@ VIDEO_FILE=/path/to/recording.mp4
 
 回放按媒体时间戳以原速发送 JPEG。配置 `--publish-url` 时，首次连上远端后开始回放，文件有音轨时自动上传 16 kHz 单声道 PCM。只在本机回放时，首个 `/frames` 订阅者连上后开始。到达文件末尾后服务继续接收回传，`/health` 的 `replay_state` 为 `finished`。如果解码失败，`replay_error` 显示原因。回放使用现有实时队列，连接中断和处理积压可能造成丢帧。
 
+## 数据集评测
+
+`esp32-eval run` 读取本地子集清单，把每条用例按原速发送到指定的 `/ingest`。每条用例使用独立的模型连接。运行时记录帧的素材时间、回传事件、耗时和失败状态，到用例结束后写入 JSONL。评分只在 `score` 阶段读取该文件离线计算。
+
+```bash
+"$VENV/bin/python" -m pip install -e '.[evaluation]'
+
+"$VENV/bin/esp32-eval" list --dataset ovo-bench \
+  --manifest "$DATASET_DIR/ovo-bench/curated_manifest.json" --limit 5
+
+"$VENV/bin/esp32-eval" run --dataset ovo-bench \
+  --manifest "$DATASET_DIR/ovo-bench/curated_manifest.json" \
+  --pipeline dispider --publish-url ws://127.0.0.1:18139/ingest \
+  --limit 1 --output "$EVENTS_DIR/ovo-eval.jsonl"
+
+"$VENV/bin/esp32-eval" score "$EVENTS_DIR/ovo-eval.jsonl" \
+  --output "$EVENTS_DIR/ovo-report.json"
+```
+
+HoloAssist 和 ProAssist 分别使用 `--dataset holoassist` 和 `--dataset proassist`，并传入对应的 `curated_manifest.json`。`--case-id` 可选 `list` 返回的单条用例。ProAssist 的 Arrow JPEG 按其预处理帧率 2 fps 回放。`--audio-dir` 可另存 OpenGlass 回传的 24 kHz 单声道 float32 PCM。OpenGlass 评测文字任务需要配置 Piper，ProAssist 生成答案需要使用完整模式。`--settle-seconds` 控制片段结束后等最终回应的时长。
+
+| 子集 | 回放及离线报告 |
+| --- | --- |
+| OVO-Bench | 在前缀开始提交问题，播到标注的检查点。报告选择题、计数及不同检查点的分类准确率。 |
+| HoloAssist | 按标注动作区间回放，报告错误识别的准确率、精确率、召回率和 F1。 |
+| ProAssist | 按素材时间提交对话中的用户轮次，按时间窗匹配参考回复，报告词元 F1、精确匹配和覆盖率。 |
+
+报告保留逐条预测和模型遥测，可按任务和模型比较实际跑过的本地子集。上述分数使用本项目的评分规则。若要与论文表格比较，需使用相同的任务协议、划分与官方评分器。
+
 ## 帧格式
 
 每条 WebSocket 二进制消息依次包含 **4 字节大端 JSON 长度、UTF-8 JSON、JPEG 原字节**。
@@ -186,14 +215,15 @@ tar --exclude='__pycache__' -cf - README.md pyproject.toml src | \
 
 `esp32-dispider` 运行在模型机器的 Dispider Python 环境中。它与采集器独立运行，复用公开的 `DispiderStreamingAdapter` 接口。通过 `--repo` 选择模型源码，通过 `--model` 选择本地权重。独立安装时用模型环境的 Python 执行 `python -m pip install '.[dispider]'`。
 
-在服务器上进入仓库目录，用 Dispider 环境的 Python 运行。`--repo` 和 `--model` 指向你自己的上游源码和本地权重。下面使用单卡和 5 秒窗口。
+在服务器上进入仓库目录，用 Dispider 环境的 Python 运行。`--repo` 和 `--model` 指向上游源码和本地权重。下面使用论文中的均匀采样对照，每 16 秒采 16 帧，按每秒一帧的间隔取样。每条评测连接保留窗口历史，结束时处理最后一个未满窗口。[Dispider 论文](https://openaccess.thecvf.com/content/CVPR2025/papers/Qian_Dispider_Enabling_Video_LLMs_with_Active_Real-Time_Interaction_via_Disentangled_CVPR_2025_paper.pdf#page=7)
 
 ```bash
 cd "$REMOTE_DIR"
 PYTHONPATH="$REMOTE_DIR/src${PYTHONPATH:+:$PYTHONPATH}" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
   "$DISPIDER_PYTHON" -m esp32_collector.dispider_adapter \
   --repo "$DISPIDER_REPO" --model "$DISPIDER_MODEL" \
-  --window-seconds 5 --prompt 'Describe what you see and what people are doing.'
+  --window-seconds 16 --max-windows 0 --decision-kv-cache auto \
+  --prompt 'Describe what you see and what people are doing.'
 ```
 
 模型就绪后，在本机终端建立 SSH 转发，并在另一终端启动采集器。相机换网后更新 `ESP32_HOST`。

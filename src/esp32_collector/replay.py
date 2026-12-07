@@ -66,20 +66,22 @@ def presentation_time(frame, origin: Fraction) -> Fraction:
     return frame.pts * frame.time_base - origin
 
 
-def images(container, stream, origin, max_frame_bytes) -> Iterator[ReplaySample]:
+def images(container, stream, origin, max_frame_bytes, start_ns, stop_ns) -> Iterator[ReplaySample]:
     previous_ns = -1
     for frame in container.decode(stream):
         timestamp_ns = round(presentation_time(frame, origin) * NS)
-        if timestamp_ns <= previous_ns:
+        if timestamp_ns < start_ns or timestamp_ns <= previous_ns:
             continue
+        if stop_ns is not None and timestamp_ns > stop_ns:
+            break
         jpeg = BytesIO()
         frame.to_image().save(jpeg, format="JPEG")
         if jpeg.tell() > max_frame_bytes:
             raise ValueError("Replay JPEG exceeds the configured size limit")
         previous_ns = timestamp_ns
-        yield ReplaySample("image", timestamp_ns, jpeg.getvalue())
+        yield ReplaySample("image", timestamp_ns - start_ns, jpeg.getvalue())
     if previous_ns < 0:
-        raise ValueError("Replay file contains no video frames")
+        raise ValueError("Replay interval contains no video frames")
 
 
 def resampled_frames(container, stream, resampler):
@@ -88,27 +90,41 @@ def resampled_frames(container, stream, resampler):
     yield from resampler.resample(None)
 
 
-def audio_samples(container, stream, origin, resampler) -> Iterator[ReplaySample]:
+def audio_samples(container, stream, origin, resampler, start_ns, stop_ns) -> Iterator[ReplaySample]:
+    first_sample = -(-start_ns * AUDIO_RATE // NS)
+    last_sample = stop_ns * AUDIO_RATE // NS if stop_ns is not None else None
     last_end = 0
     for frame in resampled_frames(container, stream, resampler):
         start = round(presentation_time(frame, origin) * AUDIO_RATE)
-        first = max(start, last_end)
+        if last_sample is not None and start >= last_sample:
+            break
+        first = max(start, last_end, first_sample)
         end = start + frame.samples
-        if first >= end:
+        last_end = max(last_end, end)
+        limit = min(last_sample, end) if last_sample is not None else end
+        if first >= limit:
             continue
         pcm = memoryview(frame.planes[0])
-        for index in range(first, end, AUDIO_RATE):
-            stop = min(end, index + AUDIO_RATE)
+        for index in range(first, limit, AUDIO_RATE):
+            stop = min(limit, index + AUDIO_RATE)
             body = pcm[(index - start) * 2:(stop - start) * 2].tobytes()
             if sys.byteorder == "big":
                 samples = array("h", body)
                 samples.byteswap()
                 body = samples.tobytes()
-            yield ReplaySample("audio", index * NS // AUDIO_RATE, body)
-        last_end = end
+            yield ReplaySample("audio", index * NS // AUDIO_RATE - start_ns, body)
 
 
-def read_media(path: Path, include_audio: bool, max_frame_bytes: int) -> Iterator[ReplaySample]:
+def read_media(
+    path: Path, include_audio: bool, max_frame_bytes: int, start_ns: int = 0, stop_ns: int | None = None,
+) -> Iterator[ReplaySample]:
+    if path.suffix.lower() == ".arrow":
+        from .arrow_replay import arrow_images
+
+        for timestamp_ns, jpeg in arrow_images(path, max_frame_bytes, start_ns=start_ns, stop_ns=stop_ns):
+            yield ReplaySample("image", timestamp_ns - start_ns, jpeg)
+        return
+
     try:
         import av
     except ImportError as error:
@@ -119,12 +135,17 @@ def read_media(path: Path, include_audio: bool, max_frame_bytes: int) -> Iterato
             if not video.streams.video:
                 raise ValueError("Replay file has no video track")
             origin = Fraction(video.start_time or 0, av.time_base)
-            picture = images(video, video.streams.video[0], origin, max_frame_bytes)
+            offset = round((origin + Fraction(start_ns, NS)) * av.time_base)
+            if start_ns:
+                video.seek(offset, backward=True)
+            picture = images(video, video.streams.video[0], origin, max_frame_bytes, start_ns, stop_ns)
             if include_audio and video.streams.audio:
                 # Read each track independently so samples can be merged by send time.
                 with av.open(str(path)) as audio:
+                    if start_ns:
+                        audio.seek(offset, backward=True)
                     resampler = av.AudioResampler(format="s16", layout="mono", rate=AUDIO_RATE)
-                    sound = audio_samples(audio, audio.streams.audio[0], origin, resampler)
+                    sound = audio_samples(audio, audio.streams.audio[0], origin, resampler, start_ns, stop_ns)
                     yield from merge(picture, sound, key=lambda sample: sample.send_at_ns)
             else:
                 yield from picture
@@ -134,9 +155,12 @@ def read_media(path: Path, include_audio: bool, max_frame_bytes: int) -> Iterato
         raise ValueError(f"Cannot decode replay file {path.name}: {error}") from error
 
 
-async def replay_samples(path: Path, *, include_audio: bool, max_frame_bytes: int) -> AsyncIterator[ReplaySample]:
+async def replay_samples(
+    path: Path, *, include_audio: bool, max_frame_bytes: int, start_s: float = 0.0, stop_s: float | None = None,
+) -> AsyncIterator[ReplaySample]:
     loop = asyncio.get_running_loop()
-    source = read_media(path, include_audio, max_frame_bytes)
+    source = read_media(path, include_audio, max_frame_bytes, round(start_s * NS),
+                        round(stop_s * NS) if stop_s is not None else None)
     origin_ns = None
     with ThreadPoolExecutor(max_workers=1) as decoder:
         try:
