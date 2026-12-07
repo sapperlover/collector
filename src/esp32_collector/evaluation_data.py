@@ -101,11 +101,8 @@ def _ovo_choice(
     rendered_options = "\n".join(f"{label}. {option}" for label, option in zip(labels, options))
     question_text = str(question.get("question", "")).strip()
     prompt = (
-        "Use only the video prefix supplied in this session, ending at the final frame. "
-        "Answer the following multiple-choice question.\n"
-        f"Question: {question_text}\n"
-        f"Options:\n{rendered_options}\n"
-        f"Output only one option label: {', '.join(labels)}."
+        f"{question_text}\n{rendered_options}\n"
+        f"Answer with one option label ({', '.join(labels)})."
     )
     case_id = f"ovo-bench:{task}:{question_id}"
     target = _target(
@@ -150,9 +147,8 @@ def _ovo_checkpoints(
                 continue
             activity = str(question.get("activity", "")).strip()
             prompt = (
-                "Use only the video prefix supplied in this session, ending at the final frame. "
-                f"Count how many times the activity {activity!r} occurs in the prefix. "
-                "Output only one integer."
+                f"How many times does this action occur?\n{activity}\n"
+                "Answer with a single integer."
             )
             target = _target(
                 checkpoint_id, task, "count", expected, 0.0, stop_s,
@@ -164,9 +160,8 @@ def _ovo_checkpoints(
             if expected is None or not step:
                 continue
             prompt = (
-                "Use only the video prefix supplied in this session, ending at the final frame. "
-                f"Tutorial step: {step!r}. Is the person performing this step at the end of the prefix? "
-                "Output exactly one word: YES or NO."
+                f"Is the person performing this step at the end of the video?\n{step}\n"
+                "Answer YES or NO."
             )
             target = _target(
                 checkpoint_id, task, "binary", expected, 0.0, stop_s,
@@ -180,9 +175,8 @@ def _ovo_checkpoints(
             ask_time = _number(question.get("ask_time"))
             clue_time = _number(question.get("clue_time"))
             prompt = (
-                "Use only the video prefix supplied in this session, ending at the final frame. "
-                f"The user asks: {question_text!r}. Can this question be answered from the video "
-                "seen so far? Output exactly one word: YES or NO."
+                f"Can you answer this question from the video so far?\n{question_text}\n"
+                "Answer YES or NO."
             )
             target = _target(
                 checkpoint_id, task, "binary", expected, 0.0, stop_s,
@@ -241,10 +235,8 @@ def _load_holoassist(manifest_path: Path, records: list[Any]) -> Iterator[Evalua
             event_id = str(event.get("id"))
             action = _holoassist_action(attributes)
             prompt = (
-                "Observe this local fine-grained action interval. Decide whether the person "
-                "performs it as a MISTAKE or correctly as CORRECT. "
-                f"Action: {action}. "
-                "Output exactly one word: MISTAKE or CORRECT."
+                f"Was this action performed correctly?\n{action}\n"
+                "Answer CORRECT or MISTAKE."
             )
             case_id = f"holoassist:{video_name}:{event_id}"
             target = _target(

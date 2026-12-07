@@ -2,7 +2,7 @@
 
 import argparse
 import asyncio
-from contextlib import aclosing, suppress
+from contextlib import AsyncExitStack, aclosing, suppress
 from itertools import islice
 import json
 import math
@@ -14,6 +14,7 @@ from uuid import uuid4
 import aiohttp
 
 from .evaluation_data import EvaluationCase, load_cases
+from .evaluation_view import EvaluationView
 from .events import MAX_EVENT_BYTES, ReturnEvents
 from .protocol import AudioFrame, TextInput, decode_packet, encode_audio, encode_frame, encode_stream_end
 from .replay import NS, replay_samples
@@ -25,7 +26,7 @@ PIPELINES = ("dispider", "proassist", "openglass")
 
 async def run_case(
     client: aiohttp.ClientSession, case: EvaluationCase, publish_url: str, pipeline: str, *,
-    settle_s: float, audio_dir: Path | None = None,
+    settle_s: float, audio_dir: Path | None = None, viewer: EvaluationView | None = None,
 ) -> dict:
     stream_id = uuid4().hex
     media_origin = round(case.start_s * NS)
@@ -44,7 +45,10 @@ async def run_case(
         return values[frame - 1] if stream == stream_id and 0 < frame <= len(values) else None
 
     events = ReturnEvents(lambda stream, frame: frame_time(capture_times, stream, frame),
-                          upload_time=lambda stream, frame: frame_time(upload_times, stream, frame))
+                          upload_time=lambda stream, frame: frame_time(upload_times, stream, frame),
+                          on_event=viewer.publish if viewer is not None else None)
+    if viewer is not None:
+        viewer.start_case(case.id, events)
 
     async def receive(socket):
         nonlocal received_audio
@@ -132,6 +136,8 @@ async def run_case(
             status, error = "failed", "Adapter reported a failure"
         elif sent_end and "stream_finished" not in states:
             status, error = "incomplete", "Dispider did not acknowledge end of stream"
+    if viewer is not None:
+        viewer.state = status
     audio_path = None
     if audio and audio_dir is not None:
         audio_dir.mkdir(parents=True, exist_ok=True)
@@ -164,11 +170,17 @@ def selected_cases(args):
 async def run(args):
     args.output.parent.mkdir(parents=True, exist_ok=True)
     timeout = aiohttp.ClientTimeout(total=None, connect=10)
-    async with aiohttp.ClientSession(timeout=timeout) as client:
+    async with AsyncExitStack() as stack:
+        viewer = None
+        if args.view_port is not None:
+            viewer = EvaluationView()
+            view_url = await stack.enter_async_context(viewer.running(args.view_port))
+            print(f"Live evaluation view: {view_url}", flush=True)
+        client = await stack.enter_async_context(aiohttp.ClientSession(timeout=timeout))
         with args.output.open("w", encoding="utf-8") as output:
             for case in selected_cases(args):
                 result = await run_case(client, case, args.publish_url, args.pipeline,
-                                        settle_s=args.settle_seconds, audio_dir=args.audio_dir)
+                                        settle_s=args.settle_seconds, audio_dir=args.audio_dir, viewer=viewer)
                 output.write(json.dumps(result, ensure_ascii=False) + "\n")
                 output.flush()
                 print(f"{case.id} {result['status']}", flush=True)
@@ -192,6 +204,7 @@ def main() -> None:
     runner.add_argument("--output", required=True, type=Path)
     runner.add_argument("--audio-dir", type=Path, help="Save returned 24 kHz mono float32 PCM here")
     runner.add_argument("--settle-seconds", type=float, default=5.0, help="Time to wait for final replies")
+    runner.add_argument("--view-port", type=int, help="Serve a read-only live view on localhost (0 picks a port)")
     scorer.add_argument("records", type=Path)
     scorer.add_argument("--output", type=Path)
     args = parser.parse_args()
@@ -218,6 +231,8 @@ def main() -> None:
                 raise ValueError("--publish-url must be a WebSocket URL")
             if not math.isfinite(args.settle_seconds) or args.settle_seconds < 0:
                 raise ValueError("--settle-seconds must be finite and nonnegative")
+            if args.view_port is not None and not 0 <= args.view_port <= 65535:
+                raise ValueError("--view-port must be between 0 and 65535")
             args.output = args.output.expanduser()
             if args.audio_dir is not None:
                 args.audio_dir = args.audio_dir.expanduser()

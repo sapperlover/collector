@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-mode="live">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>模型回接</title>
@@ -14,9 +14,11 @@
   form { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; }
   label { display: grid; flex: 1 1 16rem; }
   input, button { font: inherit; padding: .4rem .55rem; }
+  html[data-mode="evaluation"] #input, html[data-mode="evaluation"] #input-state { display: none; }
 </style>
 <h1>模型回接</h1>
 <p id="connection" role="status">正在连接本机回接器</p>
+<p id="case-status" role="status" hidden></p>
 <form id="input">
   <label>文字输入<input name="text" required maxlength="1000" autocomplete="off"></label>
   <button type="submit">发送</button>
@@ -45,6 +47,12 @@
   const input = document.querySelector("#input");
   const inputState = document.querySelector("#input-state");
   const play = document.querySelector("#play");
+  const caseStatus = document.querySelector("#case-status");
+  const evaluationMode = document.documentElement.dataset.mode === "evaluation";
+  if (evaluationMode) {
+    document.title = "评测实时回传";
+    document.querySelector("h1").textContent = document.title;
+  }
   let pendingId;
   let audioSocket;
   let audioContext;
@@ -150,6 +158,13 @@
       const response = await fetch("./event-summary", { cache: "no-store" });
       if (!response.ok) throw new Error(response.statusText);
       const summary = await response.json();
+      if (summary.evaluation) {
+        const { case_id, state } = summary.evaluation;
+        const message = { waiting: "等待用例", running: "进行中", completed: "已完成",
+                          failed: "失败", incomplete: "未完成" }[state];
+        caseStatus.textContent = [case_id, message].filter(Boolean).join(" · ");
+        caseStatus.hidden = false;
+      }
       counts.textContent = [
         "已接收 " + summary.accepted,
         "格式错误 " + summary.invalid,

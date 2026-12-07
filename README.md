@@ -118,6 +118,8 @@ VIDEO_FILE=/path/to/recording.mp4
 
 HoloAssist 和 ProAssist 分别使用 `--dataset holoassist` 和 `--dataset proassist`，并传入对应的 `curated_manifest.json`。`--case-id` 可选 `list` 返回的单条用例。ProAssist 的 Arrow JPEG 按其预处理帧率 2 fps 回放。`--audio-dir` 可另存 OpenGlass 回传的 24 kHz 单声道 float32 PCM。OpenGlass 评测文字任务需要配置 Piper，ProAssist 生成答案需要使用完整模式。`--settle-seconds` 控制片段结束后等最终回应的时长。
 
+需要实时查看时，为 `esp32-eval run` 加上 `--view-port 8090`，打开 `http://127.0.0.1:8090/event-view`。先退出占用云端连接的普通回放。评测页面使用同一条模型连接的回传，显示最近的事件和当前用例的测量摘要，随 `run` 启停。
+
 | 子集 | 回放及离线报告 |
 | --- | --- |
 | OVO-Bench | 在前缀开始提交问题，播到标注的检查点。报告选择题、计数及不同检查点的分类准确率。 |
@@ -244,6 +246,14 @@ ssh -N -o ExitOnForwardFailure=yes -p "$SSH_PORT" \
 每个完成的窗口回传 `window_processed`、`decision_score` 和 `window_inference`。这个耗时包含入选 JPEG 的解码、模型推理以及触发后的回答生成。模型生成文字时还会回传 `message`。事件关联入选的首末源帧，便于在本机查看 `capture_to_return_ms`。打开 `http://127.0.0.1:8090/event-view` 可看这些事件。
 
 一份模型接受一路会话，断线重连时重置视频状态。默认每 16 个窗口重置一次会话和上下文，`--max-windows` 可调整。模型权重在适配器进程中持续驻留，直至进程退出。
+
+### OVO-Bench 作答模式
+
+在云端启动命令末尾添加 `--mode ovo-bench`。通过隧道查询 `/health` 时，`mode` 应为 `ovo-bench`。本机沿用「数据集评测」中的 `esp32-eval run --pipeline dispider` 和 `esp32-eval score`，可以用 `--view-port 8090` 查看实时回传。
+
+每条评测连接保留该用例的全部采样窗口。回放抵达标注时点后，适配器先补齐最后一个窗口，再直接让 Reaction 生成一次答案。小模型仍用于生成视觉时序表征，Decision 发言判定和其 KV 缓存均跳过。默认启动模式 `streaming` 继续用于相机和普通回放。
+
+这个模式参考了官方评测对每个截断片段单独调用 Reaction 的做法，采用本项目的流式采样和离线计分。[Dispider 官方 OVO-Bench 评测说明](https://github.com/Mark12Ding/Dispider/blob/master/docs/OVOBENCH_EVALUATION.md)
 
 ## 接入 ProAssist
 

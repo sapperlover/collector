@@ -1,0 +1,111 @@
+{
+  "case_status": {
+    "completed": 1
+  },
+  "quality": [
+    {
+      "dataset": "ovo-bench",
+      "pipeline": "dispider",
+      "task": "REC",
+      "kind": "count",
+      "targets": 1,
+      "answered": 0,
+      "coverage": 0.0,
+      "accuracy": 0.0
+    }
+  ],
+  "telemetry": [
+    {
+      "dataset": "ovo-bench",
+      "pipeline": "dispider",
+      "stage": "case",
+      "name": "connect_and_prepare_ms",
+      "unit": "ms",
+      "samples": 1,
+      "mean": 7.655485,
+      "p50": 7.655485,
+      "p95": 7.655485
+    },
+    {
+      "dataset": "ovo-bench",
+      "pipeline": "dispider",
+      "stage": "case",
+      "name": "replay_ms",
+      "unit": "ms",
+      "samples": 1,
+      "mean": 22131.186673,
+      "p50": 22131.186673,
+      "p95": 22131.186673
+    },
+    {
+      "dataset": "ovo-bench",
+      "pipeline": "dispider",
+      "stage": "case",
+      "name": "total_ms",
+      "unit": "ms",
+      "samples": 1,
+      "mean": 23016.302692,
+      "p50": 23016.302692,
+      "p95": 23016.302692
+    },
+    {
+      "dataset": "ovo-bench",
+      "pipeline": "dispider",
+      "stage": "metric",
+      "name": "capture_to_return_ms",
+      "unit": "ms",
+      "samples": 4,
+      "mean": 1444.90318875,
+      "p50": 1444.9054489999999,
+      "p95": 2008.310307
+    },
+    {
+      "dataset": "ovo-bench",
+      "pipeline": "dispider",
+      "stage": "model",
+      "name": "decision_score",
+      "unit": "score",
+      "samples": 2,
+      "mean": -0.9296875,
+      "p50": -0.9296875,
+      "p95": -0.806640625
+    },
+    {
+      "dataset": "ovo-bench",
+      "pipeline": "dispider",
+      "stage": "model",
+      "name": "window_inference",
+      "unit": "ms",
+      "samples": 2,
+      "mean": 1145.7622610032558,
+      "p50": 1145.7622610032558,
+      "p95": 1484.2386916279793
+    },
+    {
+      "dataset": "ovo-bench",
+      "pipeline": "dispider",
+      "stage": "status",
+      "name": "capture_to_return_ms",
+      "unit": "ms",
+      "samples": 2,
+      "mean": 1421.9125185,
+      "p50": 1421.9125185,
+      "p95": 2005.610226
+    }
+  ],
+  "predictions": [
+    {
+      "dataset": "ovo-bench",
+      "pipeline": "dispider",
+      "case_id": "ovo-bench:REC:1591:4",
+      "target_id": "1591:4",
+      "task": "REC",
+      "status": "completed",
+      "expected": 2,
+      "answer": null,
+      "media_time_s": null,
+      "parsed_answer": null,
+      "score": 0.0
+    }
+  ]
+}

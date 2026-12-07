@@ -1,6 +1,7 @@
 """Bridge collector frames and return events to the upstream Dispider runtime."""
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import replace
 from io import BytesIO
 import logging
@@ -18,26 +19,36 @@ LOGGER = logging.getLogger(__name__)
 FRAME_BUFFER = 24
 
 
-def load_model(checkpoint: Path, prompt: str, device: str, window_seconds: float, use_cache: bool) -> Model:
+def load_model(
+    checkpoint: Path, prompt: str, device: str, window_seconds: float, use_cache: bool, *,
+    mode: str = "streaming",
+) -> Model:
     from PIL import Image
-    from dispider.streaming import DispiderStreamingAdapter, ReleasedPerceptionDecisionReactionBackend
+    from dispider.streaming import (
+        DispiderClipState, DispiderStreamingAdapter, ReleasedPerceptionDecisionReactionBackend,
+    )
     import torch
 
     class JpegAdapter(DispiderStreamingAdapter):
         selected_frames: tuple[int, int] | None = None
 
         def perceive(self, window):
+            with self.decoded_window(window) as decoded:
+                return super().perceive(decoded)
+
+        @contextmanager
+        def decoded_window(self, window):
             # The upstream sampler holds JPEG references and only decodes the frames it selects.
             self.selected_frames = (window.frames[0].frame_id, window.frames[-1].frame_id)
             images = {}
-            for frame in window.frames:
-                if frame.frame_id not in images:
-                    with Image.open(BytesIO(frame.jpeg)) as image:
-                        if image.format != "JPEG" or image.width * image.height > MAX_IMAGE_PIXELS:
-                            raise ValueError("Invalid or oversized JPEG for Dispider")
-                        images[frame.frame_id] = image.convert("RGB")
             try:
-                return super().perceive(replace(window, frames=tuple(images[f.frame_id] for f in window.frames)))
+                for frame in window.frames:
+                    if frame.frame_id not in images:
+                        with Image.open(BytesIO(frame.jpeg)) as image:
+                            if image.format != "JPEG" or image.width * image.height > MAX_IMAGE_PIXELS:
+                                raise ValueError("Invalid or oversized JPEG for Dispider")
+                            images[frame.frame_id] = image.convert("RGB")
+                yield replace(window, frames=tuple(images[frame.frame_id] for frame in window.frames))
             finally:
                 for image in images.values():
                     image.close()
@@ -64,8 +75,57 @@ def load_model(checkpoint: Path, prompt: str, device: str, window_seconds: float
                 (perf_counter() - started) * 1000, answers[0].answer if answers else "",
             )
 
+    class OvoBenchAdapter(JpegAdapter):
+        def __init__(self, runtime):
+            super().__init__(runtime, prompt)
+            self.replay_clips = []
+            self.last_window_frames = None
+
+        def perceive(self, window):
+            with self.decoded_window(window) as decoded:
+                payload = self.runtime.perceive_clip(decoded)
+            self.replay_clips.append(DispiderClipState(
+                len(self.replay_clips) + 1, window.start_s, window.end_s, window.timestamp_s, payload,
+            ))
+            self.last_window_frames = self.selected_frames
+
+        def should_respond(self, perception, *, window, history):
+            return False
+
+        def window_result(self, answers, started):
+            if self.selected_frames is not None:
+                return Window(
+                    *self.selected_frames, self.replay_clips[-1].timestamp_s, None, False,
+                    (perf_counter() - started) * 1000, "",
+                )
+
+        @torch.inference_mode()
+        def flush(self):
+            if self.session.closed:
+                return None
+            started = perf_counter()
+            self.session.flush()
+            if self.last_window_frames is None:
+                return None
+            # The official evaluator calls Reaction without earlier answer positions.
+            answer = self.runtime.react(
+                tuple(self.replay_clips), question=self.question, committed_trigger_positions=(),
+            )
+            return Window(
+                *self.last_window_frames, self.replay_clips[-1].timestamp_s, None, True,
+                (perf_counter() - started) * 1000, answer,
+            )
+
+        def reset(self):
+            super().reset()
+            self.replay_clips.clear()
+            self.last_window_frames = None
+
     runtime = ReleasedPerceptionDecisionReactionBackend.from_pretrained(str(checkpoint), device=device)
-    adapter = JpegAdapter(runtime, prompt, enable_decision_kv_cache=use_cache and runtime.cache_capability.supported)
+    if mode == "ovo-bench":
+        adapter = OvoBenchAdapter(runtime)
+    else:
+        adapter = JpegAdapter(runtime, prompt, enable_decision_kv_cache=use_cache and runtime.cache_capability.supported)
     adapter.session = adapter.new_session(window_seconds=window_seconds)
 
     class SessionModel:
@@ -88,7 +148,7 @@ def load_model(checkpoint: Path, prompt: str, device: str, window_seconds: float
     return SessionModel()
 
 
-def create_app(model: Model, *, max_windows: int = 16) -> web.Application:
+def create_app(model: Model, *, max_windows: int = 16, mode: str = "streaming") -> web.Application:
     return create_stream_app(
         model,
         pipeline_id="dispider",
@@ -97,7 +157,8 @@ def create_app(model: Model, *, max_windows: int = 16) -> web.Application:
         count_field="windows",
         score_name="decision_score",
         score_unit="score",
-        max_steps=max_windows or None,
+        max_steps=max_windows if mode == "streaming" and max_windows else None,
+        mode=mode if mode == "ovo-bench" else None,
     )
 
 
@@ -110,6 +171,8 @@ def main():
     parser.add_argument("--window-seconds", type=positive_float, default=16.0)
     parser.add_argument("--max-windows", type=int, default=16, help="Reset after this many windows (0 disables resets)")
     parser.add_argument("--decision-kv-cache", choices=("auto", "off"), default="auto")
+    parser.add_argument("--mode", choices=("streaming", "ovo-bench"), default="streaming",
+                        help="In ovo-bench mode, generate one answer at the end of replay")
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8139)
     args = parser.parse_args()
@@ -124,8 +187,10 @@ def main():
     sys.path.insert(0, str(repo))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     LOGGER.info("Loading Dispider from %s on %s", repo, args.device)
-    model = load_model(checkpoint, args.prompt, args.device, args.window_seconds, args.decision_kv_cache == "auto")
-    web.run_app(create_app(model, max_windows=args.max_windows), host=args.bind, port=args.port, access_log=None)
+    model = load_model(checkpoint, args.prompt, args.device, args.window_seconds,
+                       args.decision_kv_cache == "auto", mode=args.mode)
+    web.run_app(create_app(model, max_windows=args.max_windows, mode=args.mode),
+                host=args.bind, port=args.port, access_log=None)
 
 
 if __name__ == "__main__":

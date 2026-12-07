@@ -94,9 +94,11 @@ class ReturnEvents:
         log_path: Path | None = None,
         *,
         upload_time: Callable[[str, int], int | None] | None = None,
+        on_event: Callable[[str, str], None] | None = None,
     ):
         self.capture_time = capture_time
         self.upload_time = upload_time
+        self.on_event = on_event
         self.log_path = log_path
         self.requests: OrderedDict[tuple[str, str], int] = OrderedDict()
         self.inbox: asyncio.Queue[tuple[str, int]] = asyncio.Queue(MAX_PENDING_EVENTS)
@@ -204,6 +206,8 @@ class ReturnEvents:
                 queue.get_nowait()
                 self.subscriber_dropped += 1
             queue.put_nowait(line)
+        if self.on_event is not None:
+            self.on_event(event["type"], line)
         if self.log_path is not None:
             try:
                 self.log_queue.put_nowait(line)
