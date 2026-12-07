@@ -2,8 +2,9 @@
 
 import argparse
 import asyncio
-from contextlib import AsyncExitStack, aclosing, suppress
-from itertools import islice
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, suppress
+import fcntl
+from itertools import count, islice
 import json
 import math
 from pathlib import Path
@@ -24,9 +25,44 @@ DATASETS = ("ovo-bench", "holoassist", "proassist")
 PIPELINES = ("dispider", "proassist", "openglass")
 
 
+def case_metadata(case: EvaluationCase) -> dict:
+    metadata = {
+        "dataset": case.dataset, "id": case.id, "clip_id": case.clip_id,
+        "media": str(case.media), "start_s": case.start_s, "stop_s": case.stop_s,
+        "prompt": case.prompt, "prompts": case.prompts, "targets": case.targets,
+    }
+    if case.dataset == "proassist":
+        metadata.update(subset=case.subset, split=case.split)
+    return metadata
+
+
+def adapter_ready(events):
+    return next((event["payload"] for event in events
+                 if event["type"] == "status" and event["payload"]["state"] == "ready"), {})
+
+
+@asynccontextmanager
+async def connect_adapter(client, publish_url):
+    async with AsyncExitStack() as stack:
+        for attempt in range(2):
+            try:
+                socket = await stack.enter_async_context(client.ws_connect(
+                    publish_url, heartbeat=20, compress=0, max_msg_size=max(MAX_EVENT_BYTES, 112 * 1024),
+                ))
+            except aiohttp.WSServerHandshakeError as exc:
+                if attempt or exc.status != 503:
+                    raise
+                # The previous stream can still be releasing its model after the close handshake.
+                await asyncio.sleep(.2)
+            else:
+                yield socket
+                return
+
+
 async def run_case(
     client: aiohttp.ClientSession, case: EvaluationCase, publish_url: str, pipeline: str, *,
     settle_s: float, audio_dir: Path | None = None, viewer: EvaluationView | None = None,
+    replay_options: dict | None = None,
 ) -> dict:
     stream_id = uuid4().hex
     media_origin = round(case.start_s * NS)
@@ -37,6 +73,7 @@ async def run_case(
     recorded: list[str] = []
     audio = bytearray() if audio_dir is not None else None
     sent_audio = received_audio = 0
+    image_payload_bytes = media_packet_bytes = 0
     error = None
     status = "completed"
     sent_end = False
@@ -81,38 +118,40 @@ async def run_case(
         recorder = asyncio.create_task(record(queue))
         try:
             async with events.running():
-                async with client.ws_connect(publish_url, heartbeat=20, compress=0, max_msg_size=max(
-                    MAX_EVENT_BYTES, 112 * 1024,
-                )) as socket:
+                async with connect_adapter(client, publish_url) as socket:
                     receiver = asyncio.create_task(receive(socket))
                     try:
                         if case.prompt:
                             await send_prompt(socket, case.start_s, case.prompt)
-                        later = iter(sorted(case.prompts))
-                        pending = next(later, None)
+                        options = dict(replay_options or {})
+                        if case.prompts:
+                            options["timed_prompts"] = case.prompts
                         playback_started_ns = monotonic_ns()
                         samples = replay_samples(case.media, include_audio=pipeline == "openglass",
                                                  max_frame_bytes=4 * 1024 * 1024,
-                                                 start_s=case.start_s, stop_s=case.stop_s)
+                                                 start_s=case.start_s, stop_s=case.stop_s,
+                                                 **options)
                         async with aclosing(samples):
                             async for sample in samples:
-                                media_time = (media_origin + sample.send_at_ns) / NS
-                                while pending is not None and pending[0] <= media_time:
-                                    await send_prompt(socket, *pending)
-                                    pending = next(later, None)
+                                if sample.kind == "text":
+                                    await send_prompt(socket, (media_origin + sample.timestamp_ns) / NS,
+                                                      sample.body.decode("utf-8"))
+                                    continue
                                 if sample.kind == "image":
                                     capture_times.append(monotonic_ns())
                                     frame_times.append(media_origin + sample.timestamp_ns)
                                     packet = encode_frame(stream_id, len(frame_times), sample.timestamp_ns, None, sample.body)
+                                    image_payload_bytes += len(sample.body)
                                     upload_times.append(monotonic_ns())
                                 else:
                                     sent_audio += 1
                                     packet = encode_audio(stream_id, sent_audio, sample.timestamp_ns, sample.body)
                                 await socket.send_bytes(packet)
+                                media_packet_bytes += len(packet)
                         playback_finished_ns = monotonic_ns()
                         if not frame_times:
                             raise ValueError("Replay produced no video frames")
-                        if pipeline == "dispider":
+                        if pipeline in ("dispider", "proassist"):
                             await socket.send_str(encode_stream_end(stream_id))
                             sent_end = True
                         with suppress(asyncio.TimeoutError):
@@ -135,7 +174,11 @@ async def run_case(
         if states & {"input_rejected", "inference_error", "gateway_error"}:
             status, error = "failed", "Adapter reported a failure"
         elif sent_end and "stream_finished" not in states:
-            status, error = "incomplete", "Dispider did not acknowledge end of stream"
+            status, error = "incomplete", "Adapter did not acknowledge end of stream"
+    adapter_counts = next((item["payload"] for item in reversed(returned)
+                           if item["type"] == "status" and item["payload"]["state"] == "stream_finished"
+                           and item["payload"].get("scope") == "stream"), {})
+    ready = adapter_ready(returned)
     if viewer is not None:
         viewer.state = status
     audio_path = None
@@ -146,12 +189,21 @@ async def run_case(
         audio_path = str(path)
 
     return {
-        "dataset": case.dataset, "id": case.id, "clip_id": case.clip_id, "pipeline": pipeline,
-        "stream_id": stream_id, "media": str(case.media), "start_s": case.start_s, "stop_s": case.stop_s,
-        "prompt": case.prompt, "prompts": case.prompts, "targets": case.targets, "commands": commands,
+        **case_metadata(case), "pipeline": pipeline, "stream_id": stream_id, "commands": commands,
         "status": status, "error": error, "frame_times_ns": frame_times, "events": returned,
+        "replay_options": replay_options or {}, "playback_started_mono_ns": playback_started_ns,
+        "adapter_mode": ready.get("mode"), "adapter_settings": ready.get("settings"),
+        "frame_upload_offsets_ns": [value - playback_started_ns for value in upload_times],
         "audio_file": audio_path, "stats": {
             "frames_sent": len(frame_times), "audio_sent": sent_audio, "audio_received": received_audio,
+            "image_payload_bytes": image_payload_bytes, "media_packet_bytes": media_packet_bytes,
+            "adapter_frames_received": adapter_counts.get("frames_received"),
+            "adapter_frames_invalid": adapter_counts.get("frames_invalid"),
+            "adapter_frames_dropped": adapter_counts.get("frames_dropped"),
+            "adapter_max_queue_depth": adapter_counts.get("max_queue_depth"),
+            "adapter_frames_processed": adapter_counts.get("frames_processed"),
+            "adapter_windows": adapter_counts.get("windows"),
+            "adapter_stream_ms": adapter_counts.get("adapter_stream_ms"),
             "events_dropped": events.ingest_dropped + events.subscriber_dropped, "invalid_events": events.invalid,
             "connect_and_prepare_ms": (playback_started_ns - before_connect_ns) / 1e6 if playback_started_ns else None,
             "replay_ms": (playback_finished_ns - playback_started_ns) / 1e6 if playback_finished_ns else None,
@@ -161,31 +213,129 @@ async def run_case(
 
 
 def selected_cases(args):
-    cases = load_cases(args.dataset, args.manifest)
+    split = getattr(args, "split", None)
+    cases = load_cases(args.dataset, args.manifest, split=split) if split else load_cases(args.dataset, args.manifest)
+    subset = getattr(args, "subset", None)
+    if subset:
+        cases = (case for case in cases if case.subset == subset)
     if args.case_id:
         cases = (case for case in cases if case.id == args.case_id)
     return islice(cases, args.limit) if args.limit is not None else cases
 
 
+def read_records(source):
+    """Read JSONL, leaving the cursor at the start of an interrupted final write."""
+    for line_number in count(1):
+        offset = source.tell()
+        line = source.readline()
+        if not line:
+            return
+        try:
+            record = json.loads(line)
+        except ValueError as exc:
+            if not line.endswith(b"\n"):
+                source.seek(offset)
+                return
+            raise ValueError(f"Invalid JSONL record on line {line_number}") from exc
+        if not isinstance(record, dict):
+            raise ValueError(f"Expected a JSON object on line {line_number}")
+        yield record
+
+
+def resumable_attempts(output, cases, pipeline, replay_options=None):
+    metadata = {case.id: json.loads(json.dumps(case_metadata(case))) for case in cases}
+    attempts = {}
+    completed_modes = set()
+    completed_settings = set()
+    output.seek(0)
+    for record in read_records(output):
+        case_id = record["id"]
+        if record["dataset"] != cases[0].dataset or record["pipeline"] != pipeline:
+            raise ValueError("Use a separate --output for a different dataset or pipeline")
+        if cases[0].dataset == "proassist" and record.get("split") != cases[0].split:
+            raise ValueError("Use a separate --output for a different ProAssist split")
+        if record.get("replay_options", {}) != (replay_options or {}):
+            raise ValueError("Replay settings changed since the saved run. Use a new --output")
+        if case_id in metadata and any(record.get(key) != value for key, value in metadata[case_id].items()):
+            raise ValueError(f"Case {case_id} changed since the saved run. Use a new --output")
+        attempts[case_id] = (record["status"], record["stream_id"])
+        if record["status"] == "completed":
+            ready = adapter_ready(record["events"])
+            completed_modes.add(ready.get("mode"))
+            completed_settings.add(json.dumps(ready.get("settings"), sort_keys=True))
+    return attempts, completed_modes, completed_settings
+
+
+async def check_adapter(client, publish_url, completed_modes, completed_settings, *, require_full):
+    url = urlsplit(publish_url)
+    health_url = url._replace(scheme="https" if url.scheme == "wss" else "http",
+                              path=url.path.rsplit("/", 1)[0] + "/health", query="", fragment="").geturl()
+    try:
+        async with client.get(health_url, timeout=aiohttp.ClientTimeout(total=10), raise_for_status=True) as response:
+            health = await response.json()
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        raise ValueError(f"Could not check the adapter ({exc})") from exc
+    current_mode = health.get("mode")
+    if require_full and current_mode != "full":
+        raise ValueError("A named ProAssist split needs the full ProAssist model (mode=full)")
+    if require_full and not health.get("settings"):
+        raise ValueError("Update and restart the ProAssist adapter before running a named split")
+    if completed_modes and completed_modes != {current_mode}:
+        raise ValueError("The adapter mode differs from the saved run. Use a new --output for this mode")
+    if completed_settings and completed_settings != {json.dumps(health.get("settings"), sort_keys=True)}:
+        raise ValueError("The adapter settings differ from the saved run. Use a new --output")
+
+
 async def run(args):
+    cases = list(selected_cases(args))
+    if not cases:
+        raise ValueError("No evaluation cases matched")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     timeout = aiohttp.ClientTimeout(total=None, connect=10)
+    replay_options = {name: getattr(args, name) for name in ("replay_fps", "max_video_side")
+                      if getattr(args, name, None) is not None}
     async with AsyncExitStack() as stack:
+        output = stack.enter_context(args.output.open("a+b"))
+        try:
+            fcntl.flock(output, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("Another evaluation is writing to this --output") from exc
+        if output.seek(0, 2) and not args.resume:
+            raise ValueError("Output already contains records. Use --resume or choose a new --output")
+        if args.resume:
+            attempts, completed_modes, completed_settings = resumable_attempts(output, cases, args.pipeline, replay_options)
+        else:
+            attempts, completed_modes, completed_settings = {}, set(), set()
+        pending = [case for case in cases if attempts.get(case.id, (None,))[0] != "completed"]
+        if args.resume:
+            print(f"Resuming: {len(cases) - len(pending)} completed, {len(pending)} to run", flush=True)
+        if not pending:
+            return
+        client = await stack.enter_async_context(aiohttp.ClientSession(timeout=timeout))
+        require_full = args.pipeline == "proassist" and cases[0].dataset == "proassist" and cases[0].split is not None
+        if completed_modes or require_full:
+            await check_adapter(client, args.publish_url, completed_modes, completed_settings, require_full=require_full)
+        # A killed writer can leave one partial JSON line. Keep all complete attempts.
+        end = output.tell()
+        output.truncate(end)
+        if end:
+            output.seek(end - 1)
+            if output.read(1) != b"\n":
+                output.write(b"\n")
         viewer = None
         if args.view_port is not None:
             viewer = EvaluationView()
             view_url = await stack.enter_async_context(viewer.running(args.view_port))
             print(f"Live evaluation view: {view_url}", flush=True)
-        client = await stack.enter_async_context(aiohttp.ClientSession(timeout=timeout))
-        with args.output.open("w", encoding="utf-8") as output:
-            for case in selected_cases(args):
-                result = await run_case(client, case, args.publish_url, args.pipeline,
-                                        settle_s=args.settle_seconds, audio_dir=args.audio_dir, viewer=viewer)
-                output.write(json.dumps(result, ensure_ascii=False) + "\n")
-                output.flush()
-                print(f"{case.id} {result['status']}", flush=True)
-            if output.tell() == 0:
-                raise ValueError("No evaluation cases matched")
+        for case in pending:
+            result = await run_case(client, case, args.publish_url, args.pipeline,
+                                    settle_s=args.settle_seconds, audio_dir=args.audio_dir, viewer=viewer,
+                                    replay_options=replay_options)
+            if case.id in attempts:
+                result["retry_of"] = attempts[case.id][1]
+            output.write((json.dumps(result, ensure_ascii=False) + "\n").encode("utf-8"))
+            output.flush()
+            print(f"{case.id} {result['status']}", flush=True)
 
 
 def main() -> None:
@@ -199,21 +349,48 @@ def main() -> None:
         mode.add_argument("--manifest", required=True, type=Path)
         mode.add_argument("--case-id")
         mode.add_argument("--limit", type=int)
+        mode.add_argument("--split", choices=("train", "val", "test", "all"),
+                          help="ProAssist dialogue split (default: test; all uses the legacy curated dialogues)")
+        mode.add_argument("--subset", help="Limit ProAssist to one source dataset")
     runner.add_argument("--publish-url", required=True)
     runner.add_argument("--pipeline", required=True, choices=PIPELINES)
     runner.add_argument("--output", required=True, type=Path)
+    runner.add_argument("--resume", action="store_true", help="Continue in the same JSONL, skipping completed cases")
+    runner.add_argument("--replay-fps", type=float, help="Sample at most one video frame per interval before upload")
+    runner.add_argument("--max-video-side", type=int, help="Resize uploaded video frames to this maximum side length")
     runner.add_argument("--audio-dir", type=Path, help="Save returned 24 kHz mono float32 PCM here")
     runner.add_argument("--settle-seconds", type=float, default=5.0, help="Time to wait for final replies")
     runner.add_argument("--view-port", type=int, help="Serve a read-only live view on localhost (0 picks a port)")
     scorer.add_argument("records", type=Path)
     scorer.add_argument("--output", type=Path)
+    scorer.add_argument("--proassist-repo", type=Path, help="Official ProAssist checkout for offline scoring")
+    scorer.add_argument("--sts-model", help="Local semantic similarity weights or model identifier")
+    scorer.add_argument("--quick", action="store_true", help="Use lightweight lexical diagnostics for ProAssist")
     args = parser.parse_args()
     try:
         if args.mode == "score":
             from .evaluation_score import score_records
 
-            with args.records.expanduser().open(encoding="utf-8") as records:
-                report = json.dumps(score_records(json.loads(line) for line in records), indent=2, ensure_ascii=False)
+            with args.records.expanduser().open("rb") as source:
+                records = list(read_records(source))
+            replaced = {record["retry_of"] for record in records if "retry_of" in record}
+            records = [record for record in records if record.get("stream_id") not in replaced]
+            proassist = [record for record in records if record["dataset"] == "proassist"]
+            if proassist and not args.quick:
+                if any(not record.get("split") for record in proassist):
+                    raise ValueError("ProAssist official scoring needs a named split, or use --quick for legacy records")
+                if args.proassist_repo is None:
+                    raise ValueError("ProAssist scoring needs --proassist-repo, or --quick for lexical diagnostics")
+                from .proassist_score import score_proassist
+
+                options = {"sts_model": args.sts_model} if args.sts_model is not None else {}
+                official = score_proassist(proassist, repo=args.proassist_repo, **options)
+            else:
+                official = None
+            report = score_records(records)
+            if official is not None:
+                report["proassist_official"] = official
+            report = json.dumps(report, indent=2, ensure_ascii=False)
             if args.output is None:
                 print(report)
             else:
@@ -221,6 +398,10 @@ def main() -> None:
             return
         if args.limit is not None and args.limit < 1:
             raise ValueError("--limit must be positive")
+        if args.dataset == "proassist":
+            args.split = None if args.split == "all" else args.split or "test"
+        elif args.split is not None or args.subset is not None:
+            raise ValueError("--split and --subset apply to ProAssist only")
         args.manifest = args.manifest.expanduser()
         if args.mode == "list":
             for case in selected_cases(args):
@@ -233,6 +414,10 @@ def main() -> None:
                 raise ValueError("--settle-seconds must be finite and nonnegative")
             if args.view_port is not None and not 0 <= args.view_port <= 65535:
                 raise ValueError("--view-port must be between 0 and 65535")
+            if args.replay_fps is not None and (not math.isfinite(args.replay_fps) or args.replay_fps <= 0):
+                raise ValueError("--replay-fps must be finite and positive")
+            if args.max_video_side is not None and args.max_video_side < 1:
+                raise ValueError("--max-video-side must be positive")
             args.output = args.output.expanduser()
             if args.audio_dir is not None:
                 args.audio_dir = args.audio_dir.expanduser()

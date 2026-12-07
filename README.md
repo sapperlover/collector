@@ -116,7 +116,9 @@ VIDEO_FILE=/path/to/recording.mp4
   --output "$EVENTS_DIR/ovo-report.json"
 ```
 
-HoloAssist 和 ProAssist 分别使用 `--dataset holoassist` 和 `--dataset proassist`，并传入对应的 `curated_manifest.json`。`--case-id` 可选 `list` 返回的单条用例。ProAssist 的 Arrow JPEG 按其预处理帧率 2 fps 回放。`--audio-dir` 可另存 OpenGlass 回传的 24 kHz 单声道 float32 PCM。OpenGlass 评测文字任务需要配置 Piper，ProAssist 生成答案需要使用完整模式。`--settle-seconds` 控制片段结束后等最终回应的时长。
+HoloAssist 和 ProAssist 分别使用 `--dataset holoassist` 和 `--dataset proassist`，并传入对应的 `curated_manifest.json`。`--case-id` 可选 `list` 返回的单条用例。`--audio-dir` 可另存 OpenGlass 回传的 24 kHz 单声道 float32 PCM。OpenGlass 评测文字任务需要配置 Piper。`--settle-seconds` 控制片段结束后等最终回应的时长。
+
+评测中断后，沿用相同的模型设置、数据划分、回放参数和 `--output`，在 `run` 命令加上 `--resume`。已完成的用例直接复用，失败和未完成的用例重新回放。原始 JSONL 保留每次尝试，离线计分只采用同一用例的最后一次尝试。
 
 需要实时查看时，为 `esp32-eval run` 加上 `--view-port 8090`，打开 `http://127.0.0.1:8090/event-view`。先退出占用云端连接的普通回放。评测页面使用同一条模型连接的回传，显示最近的事件和当前用例的测量摘要，随 `run` 启停。
 
@@ -124,9 +126,27 @@ HoloAssist 和 ProAssist 分别使用 `--dataset holoassist` 和 `--dataset proa
 | --- | --- |
 | OVO-Bench | 在前缀开始提交问题，播到标注的检查点。报告选择题、计数及不同检查点的分类准确率。 |
 | HoloAssist | 按标注动作区间回放，报告错误识别的准确率、精确率、召回率和 F1。 |
-| ProAssist | 按素材时间提交对话中的用户轮次，按时间窗匹配参考回复，报告词元 F1、精确匹配和覆盖率。 |
+| ProAssist | 对话输入与参考回复对齐到官方 2 fps 帧网格。离线用官方时间窗和语义匹配报告发言精确率、召回率、F1、Jaccard、时间偏差及生成文本指标。 |
 
-报告保留逐条预测和模型遥测，可按任务和模型比较实际跑过的本地子集。上述分数使用本项目的评分规则。若要与论文表格比较，需使用相同的任务协议、划分与官方评分器。
+### ProAssist 数据划分与计分
+
+`list` 和 `run` 默认使用 `--split test`。`--split val` 和 `--split test` 依据发布的 `val_test_split.json` 和对应的 `*_filtered.json`，`--split train` 使用清单中标为 train 的子集，`--split all` 用于读取旧的混合清单。`--subset` 可以选择一个来源，例如 `--subset ego4d`。
+
+在已安装 [ProAssist 官方依赖](https://github.com/pro-assist/ProAssist#installation)、`pycocoevalcap`、Java 及本地 `sentence-transformers/all-mpnet-base-v2` 权重的评分环境执行以下命令。`--sts-model` 可指向权重目录。只需要排查文字回传时可以用 `score --quick` 查看词元 F1 和覆盖率。
+
+```bash
+PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" "$SCORE_PYTHON" -m esp32_collector.evaluation score \
+  "$EVENTS_DIR/proassist-test/records.jsonl" --proassist-repo "$PROASSIST_REFERENCE_REPO" \
+  --output "$EVENTS_DIR/proassist-test/report.json"
+```
+
+`proassist_official` 按来源和划分分别汇总匹配、漏答、多答，以及 BLEU、CIDEr 和 METEOR。论文无任务知识 I5 的发言阈值为 Ego4D 0.3、EpicKitchens 0.3、HoloAssist 0.3、EgoExoLearn 0.4、Assembly101 0.3、WTaG 0.4。对比这组基线时按来源启动相应的 `--not-talk-threshold` 并分别保存记录。[ProAssist 论文](https://aclanthology.org/2025.emnlp-main.605/)
+
+### 帧率、分辨率与系统测量
+
+给 `run` 添加 `--replay-fps 1 --max-video-side 384`，可以在发送前降低采样频率并等比缩小图像。省略这两个参数时沿用素材输入。ProAssist Arrow 的原始采样是 2 fps，高于 2 fps 的输入实验需要更高帧率的源素材。云端适配器仍按各自的模型采样策略处理收到的帧。
+
+`report.json` 的 `transport` 汇总上传帧数、应用层字节、云端实际处理吞吐、队列丢帧和峰值队列深度。`telemetry` 记录上传相对播放计划的偏移、推理队列等待、推理耗时和回传延迟。媒体包字节包含应用协议帧头和媒体内容。实际链路流量和设备功耗需要在对应链路和设备上测量。`return_since_replay_start_ms` 使用本机时钟记录辅助实际回传的时刻，答案关联的素材帧时间用于内容和时点匹配。
 
 ## 帧格式
 
@@ -168,7 +188,7 @@ PY
 {"version":1,"type":"input.text","stream_id":"STREAM_FROM_FRAME","request_id":"task-1","payload":{"text":"帮我留意桌上的杯子"}}
 ```
 
-本机可从 `/event-view` 发送文字，也可调用 `POST /input`。请求体为 `{"text":"新任务"}`，可附带 `request_id`。HTTP 202 表示进入本机发送队列。模型端实际处理后，通过 `status` 返回同一个 `request_id` 及 `input_applied` 或 `input_rejected`。断线时清空未发送的文字，避免自动在新会话重复执行。Dispider 和 ProAssist 从下一张处理帧开始使用新任务，并重置模型历史。
+本机可从 `/event-view` 发送文字，也可调用 `POST /input`。请求体为 `{"text":"新任务"}`，可附带 `request_id`。HTTP 202 表示进入本机发送队列。模型端实际处理后，通过 `status` 返回同一个 `request_id` 及 `input_applied` 或 `input_rejected`。断线时清空未发送的文字，避免自动在新会话重复执行。Dispider 和 ProAssist 将同一连接中的新文字追加到已有上下文，从消息之后的帧开始使用。
 
 用 `--audio-url ws://$ESP32_HOST/ws_audio_v2` 启用麦克风。PCM 走 WebSocket 二进制消息，仍是 4 字节大端头长度、JSON 和原始字节。帧头包含 `kind: "audio"`、`stream_id`、`audio_seq`、`timestamp_ns`、`encoding: "s16le"`、`sample_rate: 16000` 和 `channels: 1`。采集器将设备时间戳映射到 JPEG 使用的本机单调时钟，结合音频包序号处理同时间戳的批次和缺包。音频按顺序排队，队列满时拒收新包，`/health` 显示缺包和丢弃计数。Dispider 和 ProAssist 只消费图像和文字。
 
@@ -241,11 +261,11 @@ ssh -N -o ExitOnForwardFailure=yes -p "$SSH_PORT" \
   --publish-url ws://127.0.0.1:18139/ingest --events-log "$EVENTS_DIR/dispider.jsonl"
 ```
 
-适配器用源帧时间戳驱动模型。默认每 16 秒一个窗口，可用 `--window-seconds` 调整，窗口由上游采样 16 帧。适配器只解码入选的 JPEG，并用单独的线程运行模型。推理期间仍可收帧。队列最多留 24 帧，满后保留最新帧，`GET /health` 显示丢帧和推理计数。
+适配器用源帧时间戳驱动模型。默认每 16 秒一个窗口，可用 `--window-seconds` 调整。每个窗口均分成 16 段，取最接近各段中点的帧。未满窗口以收到的最后一帧为终点，按实际长度重新均分。源帧稀疏时，相邻采样点可能选中同一帧。适配器保留当前窗口的 JPEG 引用，只解码入选帧。推理期间仍可收帧。队列最多留 24 帧，满后保留最新帧，`GET /health` 显示丢帧和推理计数。
 
 每个完成的窗口回传 `window_processed`、`decision_score` 和 `window_inference`。这个耗时包含入选 JPEG 的解码、模型推理以及触发后的回答生成。模型生成文字时还会回传 `message`。事件关联入选的首末源帧，便于在本机查看 `capture_to_return_ms`。打开 `http://127.0.0.1:8090/event-view` 可看这些事件。
 
-一份模型接受一路会话，断线重连时重置视频状态。默认每 16 个窗口重置一次会话和上下文，`--max-windows` 可调整。模型权重在适配器进程中持续驻留，直至进程退出。
+一份模型接受一路会话，断线重连时重置视频状态。默认 `--max-windows 0`，同一连接保留窗口历史。追问会保留已采样窗口和真实对话，只为新问题重建 Decision 状态。默认 16 帧、16 秒固定窗口对应论文的均匀采样对照。论文主设置使用场景分段和异步 Reaction。当前适配器的 `window_inference` 计入解码、Decision 和触发后的 Reaction，也包含追问引起的 Decision 重建。[Dispider 论文](https://openaccess.thecvf.com/content/CVPR2025/papers/Qian_Dispider_Enabling_Video_LLMs_with_Active_Real-Time_Interaction_via_Disentangled_CVPR_2025_paper.pdf)
 
 ### OVO-Bench 作答模式
 
@@ -285,7 +305,7 @@ ssh -N -o ExitOnForwardFailure=yes -p "$SSH_PORT" \
 
 打开 `http://127.0.0.1:8090/event-view` 查看回传，也可以在 `http://127.0.0.1:18140/health` 查看云端 `frames_processed` 等计数。日志中的 `capture_to_return_ms` 从本机读完 JPEG 起算。
 
-显存充足时，去掉 `--vision-check` 启用完整 ProAssist I5，使用 `--prompt` 设置任务。完整模式还会回传 `not_talk_probability`，模型生成非空文字时发送 `message`。适配器在断线或达到 `--context-tokens` 的预算时重置对话。
+显存充足时，去掉 `--vision-check` 启用完整 ProAssist I5。默认从系统消息开始，实时任务可以用 `--prompt` 提供初始用户指令。完整模式回传 `not_talk_probability`，生成文字时发送 `message`。`--context-tokens` 默认 4096，接近预算时沿用官方进度摘要生成方法，用摘要续接上下文。摘要生成开销计入 `frame_inference`。
 
 ## 接入 OpenGlass
 

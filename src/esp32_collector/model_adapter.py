@@ -1,10 +1,12 @@
 """Receive collector frames and return events for a single streaming model session."""
 
 import asyncio
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 import logging
+from time import monotonic_ns
 from typing import Protocol
 from uuid import uuid4
 
@@ -84,6 +86,7 @@ def create_stream_app(
     score_unit: str,
     max_steps: int | None = None,
     mode: str | None = None,
+    settings: dict | None = None,
 ) -> web.Application:
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=pipeline_id)
     active: web.WebSocketResponse | None = None
@@ -91,20 +94,24 @@ def create_stream_app(
     counts = dict(frames_received=0, frames_invalid=0, frames_dropped=0, answers=0, errors=0)
     counts[count_field] = 0
     mode_field = {"mode": mode} if mode is not None else {}
+    settings_field = {"settings": settings} if settings is not None else {}
 
     async def health(_request):
-        return web.json_response({"ready": True, "connected": active is not None, **mode_field, **counts})
+        return web.json_response({"ready": True, "connected": active is not None, **mode_field, **settings_field, **counts})
 
-    async def infer(socket, buffer, commands):
+    async def infer(socket, buffer, commands, stream_counts, count):
         loop = asyncio.get_running_loop()
-        first = await buffer.get()
-        if first is None:
+        item = await buffer.get()
+        if item is None:
             return
+        first, first_queued_ns = item
         session_id = uuid4().hex
         origin_ns = first.timestamp_ns
         steps = 0
         reset_pending = False
         active_request_id = None
+        append_user_message = getattr(model, "append_user_message", None)
+        set_prompt = append_user_message or getattr(model, "set_prompt", None)
 
         async def emit(event_type, payload, result=None):
             event = dict(version=VERSION, type=event_type, stream_id=first.stream_id,
@@ -118,27 +125,30 @@ def create_stream_app(
                     event.update(frame_start_id=result.first_id, frame_end_id=result.last_id)
             await asyncio.wait_for(socket.send_json(event), timeout=SEND_TIMEOUT)
 
-        async def emit_result(result):
-            counts[count_field] += 1
-            await emit("status", dict(state=f"{work_unit}_processed", timestamp_s=result.timestamp_s,
-                                      triggered=result.triggered, **mode_field), result)
+        async def emit_result(result, queue_ms=None):
+            count(count_field)
+            status = dict(state=f"{work_unit}_processed", timestamp_s=result.timestamp_s,
+                          triggered=result.triggered, **mode_field)
+            if queue_ms is not None:
+                status["queue_wait_ms"] = queue_ms
+            await emit("status", status, result)
             await emit("metric", dict(stage="model", name=f"{work_unit}_inference", unit="ms",
                                       value=result.inference_ms, **mode_field), result)
             if result.score is not None:
                 await emit("metric", dict(stage="model", name=score_name, unit=score_unit,
                                           value=result.score), result)
             if result.answer:
-                counts["answers"] += 1
+                count("answers")
                 await emit("message", dict(text=result.answer, timestamp_s=result.timestamp_s), result)
 
-        frame = first
         try:
-            await emit("status", {"state": "ready", **mode_field})
-            while frame is not None:
-                while not commands.empty():
-                    command = commands.get_nowait()
+            await emit("status", {"state": "ready", **mode_field, **settings_field})
+            while item is not None:
+                frame, queued_ns = item
+                queue_ms = (monotonic_ns() - queued_ns) / 1e6
+                while commands and commands[0][0] < frame.frame_id:
+                    _, command = commands.popleft()
                     try:
-                        set_prompt = getattr(model, "set_prompt", None)
                         if set_prompt is None:
                             raise ValueError("This adapter does not accept text input")
                         await loop.run_in_executor(executor, set_prompt, command.text)
@@ -146,8 +156,9 @@ def create_stream_app(
                         await emit("status", {"state": "input_rejected", "request_id": command.request_id,
                                               "detail": str(error)})
                     else:
-                        steps, reset_pending, origin_ns = 0, False, frame.timestamp_ns
-                        session_id = uuid4().hex
+                        if append_user_message is None:
+                            steps, reset_pending, origin_ns = 0, False, frame.timestamp_ns
+                            session_id = uuid4().hex
                         active_request_id = command.request_id
                         await emit("status", {"state": "input_applied", "request_id": command.request_id,
                                               **mode_field})
@@ -163,23 +174,25 @@ def create_stream_app(
                 try:
                     result = await loop.run_in_executor(executor, model.push, frame, timestamp_s)
                 except InvalidImage:
-                    counts["frames_invalid"] += 1
+                    count("frames_invalid")
                     result = None
                 if result is not None:
                     steps += 1
                     reset_pending = result.reset_required
-                    await emit_result(result)
-                frame = await buffer.get()
+                    await emit_result(result, queue_ms)
+                item = await buffer.get()
             flush = getattr(model, "flush", None)
             if flush is not None:
                 result = await loop.run_in_executor(executor, flush)
                 if result is not None:
                     await emit_result(result)
-            await emit("status", {"state": "stream_finished", **counts})
+            elapsed_ms = (monotonic_ns() - first_queued_ns) / 1e6
+            await emit("status", {"state": "stream_finished", "scope": "stream",
+                                  "adapter_stream_ms": elapsed_ms, **mode_field, **stream_counts})
         except (ConnectionError, asyncio.TimeoutError):
             pass
         except Exception:
-            counts["errors"] += 1
+            count("errors")
             LOGGER.exception("%s inference failed", pipeline_id)
             with suppress(ConnectionError, RuntimeError, asyncio.TimeoutError):
                 await emit("status", {"state": "inference_error", "detail": "See adapter log"})
@@ -196,9 +209,16 @@ def create_stream_app(
             await socket.prepare(request)
             active = socket
             # One extra slot lets end-of-stream follow the last buffered frame.
-            buffer: asyncio.Queue[Frame | None] = asyncio.Queue(frame_buffer + 1)
-            commands: asyncio.Queue[TextInput] = asyncio.Queue(TEXT_QUEUE_SIZE)
-            worker = asyncio.create_task(infer(socket, buffer, commands))
+            buffer: asyncio.Queue[tuple[Frame, int] | None] = asyncio.Queue(frame_buffer + 1)
+            commands: deque[tuple[int, TextInput]] = deque()
+            stream_counts = dict.fromkeys(counts, 0)
+            stream_counts["max_queue_depth"] = 0
+
+            def count(name):
+                counts[name] += 1
+                stream_counts[name] += 1
+
+            worker = asyncio.create_task(infer(socket, buffer, commands, stream_counts, count))
             stream_id, last_id, last_ns = None, 0, -1
             try:
                 async for message in socket:
@@ -215,10 +235,10 @@ def create_stream_app(
                             if stream_id not in (None, command.stream_id):
                                 raise ValueError("Stream identity changed")
                             stream_id = command.stream_id
-                            if commands.full():
+                            if len(commands) == TEXT_QUEUE_SIZE:
                                 await socket.close(code=1013, message=b"Text input queue is full", drain=False)
                                 break
-                            commands.put_nowait(command)
+                            commands.append((last_id, command))
                             continue
                         if message.type != WSMsgType.BINARY:
                             continue
@@ -229,14 +249,15 @@ def create_stream_app(
                         if stream_id not in (None, frame.stream_id) or frame.frame_id <= last_id or frame.timestamp_ns <= last_ns:
                             raise ValueError("Stream identity or frame order changed")
                     except (ValueError, RecursionError):
-                        counts["frames_invalid"] += 1
+                        count("frames_invalid")
                     else:
                         stream_id, last_id, last_ns = frame.stream_id, frame.frame_id, frame.timestamp_ns
-                        counts["frames_received"] += 1
+                        count("frames_received")
                         if buffer.qsize() == frame_buffer:
                             buffer.get_nowait()
-                            counts["frames_dropped"] += 1
-                        buffer.put_nowait(frame)
+                            count("frames_dropped")
+                        buffer.put_nowait((frame, monotonic_ns()))
+                        stream_counts["max_queue_depth"] = max(stream_counts["max_queue_depth"], buffer.qsize())
                     await asyncio.sleep(0)
             finally:
                 worker.cancel()

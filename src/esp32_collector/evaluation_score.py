@@ -48,6 +48,7 @@ def score_records(records: Iterable[dict]) -> dict:
     statuses = Counter()
     predictions = []
     measurements = defaultdict(list)
+    transport = defaultdict(Counter)
 
     for record in records:
         dataset, pipeline = record["dataset"], record["pipeline"]
@@ -96,16 +97,44 @@ def score_records(records: Iterable[dict]) -> dict:
             })
 
         for event in events:
+            payload = event["payload"]
             if event["type"] == "metric":
-                payload = event["payload"]
                 key = dataset, pipeline, payload["stage"], payload["name"], payload["unit"]
                 measurements[key].append(payload["value"])
+            if event["type"] == "status" and "queue_wait_ms" in payload:
+                measurements[(dataset, pipeline, "adapter", "queue_wait_ms", "ms")].append(payload["queue_wait_ms"])
+            if event["type"] == "message" and record.get("playback_started_mono_ns") is not None:
+                received_ns = event.get("received_mono_ns")
+                if received_ns is not None:
+                    elapsed = (received_ns - record["playback_started_mono_ns"]) / 1e6
+                    measurements[(dataset, pipeline, "message", "return_since_replay_start_ms", "ms")].append(elapsed)
             for name in ("capture_to_return_ms", "upload_to_return_ms", "submit_to_return_ms"):
                 if name in event:
                     measurements[(dataset, pipeline, event["type"], name, "ms")].append(event[name])
-        for name, value in record.get("stats", {}).items():
+        for timestamp_ns, upload_offset_ns in zip(frame_times, record.get("frame_upload_offsets_ns", ())):
+            due_ns = timestamp_ns - round(record["start_s"] * 1e9)
+            measurements[(dataset, pipeline, "replay", "upload_schedule_delay_ms", "ms")].append(
+                (upload_offset_ns - due_ns) / 1e6,
+            )
+        stats = record.get("stats", {})
+        for name, value in stats.items():
             if name.endswith("_ms") and value is not None:
                 measurements[(dataset, pipeline, "case", name, "ms")].append(value)
+        if stats.get("replay_ms") and stats.get("media_packet_bytes") is not None:
+            totals = transport[(dataset, pipeline)]
+            totals["cases"] += 1
+            for name in ("frames_sent", "media_packet_bytes", "image_payload_bytes", "replay_ms"):
+                totals[name] += stats[name]
+            if stats.get("adapter_frames_received") is not None:
+                totals["cases_with_adapter_counts"] += 1
+                for name in ("adapter_frames_received", "adapter_frames_invalid", "adapter_frames_dropped"):
+                    totals[name] += stats[name]
+                totals["adapter_max_queue_depth"] = max(
+                    totals["adapter_max_queue_depth"], stats.get("adapter_max_queue_depth") or 0,
+                )
+                for name in ("adapter_frames_processed", "adapter_windows", "adapter_stream_ms"):
+                    if stats.get(name) is not None:
+                        totals[name] += stats[name]
 
     quality = []
     for (dataset, pipeline, task, kind), group in sorted(groups.items()):
@@ -129,4 +158,18 @@ def score_records(records: Iterable[dict]) -> dict:
         telemetry.append(dict(dataset=dataset, pipeline=pipeline, stage=stage, name=name, unit=unit,
                               samples=len(values), mean=sum(values) / len(values), p50=median(values),
                               p95=ordered[math.ceil(0.95 * len(values)) - 1]))
-    return {"case_status": dict(statuses), "quality": quality, "telemetry": telemetry, "predictions": predictions}
+    transport_rows = []
+    for (dataset, pipeline), totals in sorted(transport.items()):
+        replay_s = totals["replay_ms"] / 1000
+        row = dict(dataset=dataset, pipeline=pipeline, **totals,
+                   upload_fps=totals["frames_sent"] / replay_s,
+                   media_packet_bps=totals["media_packet_bytes"] * 8 / replay_s)
+        if totals["adapter_stream_ms"] > 0:
+            elapsed_s = totals["adapter_stream_ms"] / 1000
+            if "adapter_frames_processed" in totals:
+                row["adapter_processed_fps"] = totals["adapter_frames_processed"] / elapsed_s
+            if "adapter_windows" in totals:
+                row["adapter_windows_per_s"] = totals["adapter_windows"] / elapsed_s
+        transport_rows.append(row)
+    return {"case_status": dict(statuses), "quality": quality, "telemetry": telemetry,
+            "transport": transport_rows, "predictions": predictions}

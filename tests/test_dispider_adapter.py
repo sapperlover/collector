@@ -22,6 +22,74 @@ JPEG = b"\xff\xd8mock jpeg\xff\xd9"
 
 class DispiderAdapterTests(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(find_spec("PIL"), "requires Pillow")
+    def test_follow_up_rebuilds_decision_with_retained_visual_and_dialogue_history(self):
+        class UpstreamAdapter:
+            threshold = 0
+            verify_cache_with_oracle = False
+
+            def __init__(self, runtime, question, *, enable_decision_kv_cache):
+                self.runtime = runtime
+                self.question = question
+                self.enable_decision_kv_cache = enable_decision_kv_cache
+                self.clips = ()
+                self.decisions = []
+                self._committed_trigger_positions = ()
+
+            def push_frames(self, frames, timestamps):
+                frame_id = frames[0].frame_id
+                self.selected_frames = (frame_id, frame_id)
+                triggered = self.should_respond(frame_id, window=timestamps[0], history=())
+                if triggered:
+                    return [SimpleNamespace(answer=self.runtime.react(self.clips, question=self.question))]
+                return []
+
+            def should_respond(self, perception, *, window, history):
+                self.clips += (perception,)
+                result = self.runtime.decide(
+                    self.clips, question=self.question, committed_trigger_positions=self._committed_trigger_positions,
+                    use_cache=self.enable_decision_kv_cache, verify_with_oracle=False,
+                )
+                triggered = result.score > self.threshold
+                if triggered:
+                    self._committed_trigger_positions += (len(self.clips),)
+                self.decisions.append(SimpleNamespace(timestamp_s=window, score=result.score, triggered=triggered))
+                return triggered
+
+        class UpstreamSession:
+            def __init__(self, adapter, *_components, **_settings):
+                self.push_frames = adapter.push_frames
+
+        runtime = SimpleNamespace(
+            cache_capability=SimpleNamespace(supported=True), reset=Mock(),
+            decide=Mock(side_effect=[SimpleNamespace(score=score) for score in (1, -1, 1)]),
+            react=Mock(side_effect=["The cup is red.", "The red cup is on the table."]),
+        )
+        from_pretrained = Mock(return_value=runtime)
+        upstream = SimpleNamespace(
+            DispiderClipState=object, DispiderStreamingAdapter=UpstreamAdapter, StreamingSession=UpstreamSession,
+            ReleasedPerceptionDecisionReactionBackend=SimpleNamespace(from_pretrained=from_pretrained),
+        )
+        torch = SimpleNamespace(inference_mode=lambda: lambda fn: fn)
+        with patch.dict(sys.modules, {"dispider.streaming": upstream, "torch": torch}):
+            model = load_model(Path("checkpoint"), "default", "cpu", 16, True)
+        from_pretrained.assert_called_once_with("checkpoint", device="cpu", generation_kwargs={"max_new_tokens": 256})
+
+        model.append_user_message("Which color is the cup?")
+        self.assertEqual(model.push(SimpleNamespace(frame_id=1), 15.5).answer, "The cup is red.")
+        model.append_user_message("Where is it now?")
+        reply = model.push(SimpleNamespace(frame_id=2), 31.5)
+        self.assertEqual(reply.timestamp_s, 31.5)
+        self.assertEqual(reply.answer, "The red cup is on the table.")
+        self.assertEqual([call.args[0] for call in runtime.decide.call_args_list], [(1,), (1,), (1, 2)])
+        self.assertEqual(runtime.decide.call_args.kwargs["committed_trigger_positions"], ())
+        runtime.reset.assert_called_once()
+        self.assertEqual(runtime.react.call_count, 2)
+        self.assertEqual(runtime.react.call_args.args[0], (1, 2))
+        self.assertIn("User: Which color is the cup?\nAssistant: The cup is red.",
+                      runtime.react.call_args.kwargs["question"])
+        self.assertTrue(runtime.react.call_args.kwargs["question"].endswith("User: Where is it now?"))
+
+    @unittest.skipUnless(find_spec("PIL"), "requires Pillow")
     async def test_ovo_bench_generates_once_at_end_using_all_windows(self):
         from PIL import Image
 
@@ -34,9 +102,10 @@ class DispiderAdapterTests(unittest.IsolatedAsyncioTestCase):
             complete: bool
 
         class UpstreamSession:
-            def __init__(self, adapter, window_seconds):
+            def __init__(self, adapter, *_components, window_seconds, frames_per_window):
                 self.adapter = adapter
                 self.window_seconds = window_seconds
+                self.frames_per_window = frames_per_window
                 self.pending = None
                 self.closed = False
 
@@ -67,9 +136,6 @@ class DispiderAdapterTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self, runtime, question):
                 self.runtime, self.question = runtime, question
 
-            def new_session(self, *, window_seconds):
-                return UpstreamSession(self, window_seconds)
-
             def reset(self):
                 pass
 
@@ -80,13 +146,15 @@ class DispiderAdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.timestamp_s = timestamp_s
 
         runtime = SimpleNamespace(perceive_clip=lambda window: window.complete, react=Mock(return_value="B"))
+        from_pretrained = Mock(return_value=runtime)
         upstream = SimpleNamespace(
-            DispiderClipState=ClipState, DispiderStreamingAdapter=UpstreamAdapter,
-            ReleasedPerceptionDecisionReactionBackend=SimpleNamespace(from_pretrained=lambda *args, **kwargs: runtime),
+            DispiderClipState=ClipState, DispiderStreamingAdapter=UpstreamAdapter, StreamingSession=UpstreamSession,
+            ReleasedPerceptionDecisionReactionBackend=SimpleNamespace(from_pretrained=from_pretrained),
         )
         torch = SimpleNamespace(inference_mode=lambda: lambda fn: fn)
         with patch.dict(sys.modules, {"dispider.streaming": upstream, "torch": torch}):
             model = load_model(Path("checkpoint"), "default", "cpu", 16, True, mode="ovo-bench")
+        from_pretrained.assert_called_once_with("checkpoint", device="cpu", generation_kwargs={"max_new_tokens": 1024})
 
         buffer = BytesIO()
         Image.new("RGB", (4, 4)).save(buffer, format="JPEG")

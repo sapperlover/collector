@@ -2,17 +2,15 @@
 
 All times exposed by this module are seconds on the source media timeline.  OVO
 cases are bounded prefixes: the question is presented when the prefix starts and
-playback stops at the scored checkpoint.  ProAssist cases start at the first
-dialogue turn and stop at the last in-bounds turn.  Their assistant targets use
-midpoints between adjacent assistant timestamps as boundaries; the first and
-last boundaries are the case bounds.  Reference replies are kept only in targets
-and are never included in prompts.
+playback stops at the scored checkpoint. Selected ProAssist splits follow the
+published frame and dialogue boundaries. Reference replies are kept only in
+targets.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 from pathlib import Path
@@ -20,6 +18,8 @@ from typing import Any
 
 
 DATASETS = ("ovo-bench", "holoassist", "proassist")
+PROASSIST_SPLITS = ("train", "val", "test")
+PROASSIST_FPS = 2
 _EPSILON = 1e-6
 _OVO_CHECKPOINT_TASKS = frozenset({"REC", "SSR", "CRR"})
 
@@ -35,12 +35,16 @@ class EvaluationCase:
     start_s: float = 0.0
     stop_s: float | None = None
     prompts: tuple[tuple[float, str], ...] = ()
+    subset: str | None = None
+    split: str | None = None
 
 
-def load_cases(dataset: str, manifest: Path) -> Iterator[EvaluationCase]:
+def load_cases(dataset: str, manifest: Path, *, split: str | None = None) -> Iterator[EvaluationCase]:
     """Yield evaluation cases from one curated manifest."""
     if dataset not in DATASETS:
         raise ValueError(f"Unknown dataset {dataset!r}; expected one of {', '.join(DATASETS)}")
+    if split is not None and (dataset != "proassist" or split not in PROASSIST_SPLITS):
+        raise ValueError(f"Invalid dataset split {split!r} for {dataset}")
 
     manifest_path = Path(manifest).expanduser().resolve()
     records = _read_json(manifest_path)
@@ -52,7 +56,7 @@ def load_cases(dataset: str, manifest: Path) -> Iterator[EvaluationCase]:
     elif dataset == "holoassist":
         yield from _load_holoassist(manifest_path, records)
     else:
-        yield from _load_proassist(manifest_path, records)
+        yield from _load_proassist(manifest_path, records, split)
 
 
 def _load_ovo(manifest_path: Path, records: list[Any]) -> Iterator[EvaluationCase]:
@@ -251,9 +255,10 @@ def _load_holoassist(manifest_path: Path, records: list[Any]) -> Iterator[Evalua
             )
 
 
-def _load_proassist(manifest_path: Path, records: list[Any]) -> Iterator[EvaluationCase]:
+def _load_proassist(manifest_path: Path, records: list[Any], split: str | None) -> Iterator[EvaluationCase]:
     root = manifest_path.parent
     dialog_cache: dict[Path, dict[str, dict[str, Any]]] = {}
+    split_cache: dict[Path, dict] = {}
 
     for record in records:
         if not isinstance(record, dict):
@@ -263,12 +268,27 @@ def _load_proassist(manifest_path: Path, records: list[Any]) -> Iterator[Evaluat
             continue
 
         dialog_path = _dialog_path(root, record)
+        subset = str(record.get("subset", "")).strip() or None
+        if split is not None:
+            subset_root = root / "processed_data" / subset if subset else dialog_path.parent
+            split_path = subset_root / "val_test_split.json"
+            if split_path not in split_cache:
+                split_cache[split_path] = _read_json(split_path) if split_path.is_file() else {}
+            if _proassist_split(record, split_cache[split_path], video_uid) != split:
+                continue
+            published_dialogs = subset_root / "generated_dialogs" / f"{split}_filtered.json"
+            if published_dialogs.is_file():
+                dialog_path = published_dialogs
+            elif split in ("val", "test"):
+                raise ValueError(f"Missing official ProAssist split annotations: {published_dialogs}")
         dialogs = dialog_cache.get(dialog_path)
         if dialogs is None:
             dialogs = _index_dialogs(_read_json(dialog_path))
             dialog_cache[dialog_path] = dialogs
         dialog = dialogs.get(video_uid)
         if dialog is None:
+            if split is not None and dialog_path == published_dialogs:
+                raise ValueError(f"{video_uid} is missing from {dialog_path}")
             continue
 
         media = _media_path(root, record, "frame_rel_path")
@@ -277,6 +297,7 @@ def _load_proassist(manifest_path: Path, records: list[Any]) -> Iterator[Evaluat
         conversations = dialog.get("conversations", [])
         if not isinstance(conversations, list):
             continue
+        frame_count = _arrow_frame_count(media) if split is not None else None
 
         for conversation_index, conversation in enumerate(conversations):
             if not isinstance(conversation, dict):
@@ -284,12 +305,74 @@ def _load_proassist(manifest_path: Path, records: list[Any]) -> Iterator[Evaluat
             turns = conversation.get("conversation", [])
             if not isinstance(turns, list):
                 continue
-            case = _proassist_case(
-                media, clip_id, media_start, media_end, video_uid,
-                conversation_index, turns,
-            )
+            if frame_count is None:
+                case = _proassist_case(
+                    media, clip_id, media_start, media_end, video_uid, conversation_index, turns,
+                )
+            else:
+                case = _proassist_aligned_case(media, video_uid, conversation_index, turns, media_start, frame_count)
             if case is not None:
-                yield case
+                yield replace(case, subset=subset, split=split)
+
+
+def _proassist_split(record: dict, split_map: dict, video_uid: str) -> str | None:
+    declared = record.get("split")
+    annotation = split_map.get(video_uid)
+    if annotation is not None:
+        official = annotation[0]
+        if official not in ("val", "test") or (declared in PROASSIST_SPLITS and declared != official):
+            raise ValueError(f"Conflicting ProAssist split for {video_uid}: {declared!r} and {official!r}")
+        return official
+    return declared if declared in PROASSIST_SPLITS else None
+
+
+def _arrow_frame_count(media: Path) -> int:
+    try:
+        import pyarrow as pa
+    except ImportError as error:
+        raise ValueError("ProAssist frame alignment requires pip install '.[evaluation]'") from error
+    with pa.memory_map(str(media), "r") as source, pa.ipc.open_stream(source) as reader:
+        return sum(batch.num_rows for batch in reader)
+
+
+def _proassist_aligned_case(
+    media: Path, video_uid: str, conversation_index: int, turns: list[Any], media_start: float,
+    frame_count: int,
+) -> EvaluationCase | None:
+    # Match ProAssist's prepare/conversation.py: frame ranges end just before
+    # the quantized turn boundary. User text is then consumed with the next frame.
+    first_frame = math.floor(media_start * PROASSIST_FPS)
+    boundary = first_frame
+    prompts = []
+    references = []
+    for turn in turns:
+        if not isinstance(turn, dict) or turn.get("role") not in ("user", "assistant"):
+            continue
+        time_s = _number(turn.get("time"))
+        if time_s is None:
+            continue
+        boundary = max(boundary + 1, min(math.floor(time_s * PROASSIST_FPS), frame_count - 1))
+        if boundary >= frame_count:
+            break
+        content = str(turn.get("content") or "").strip()
+        if not content:
+            continue
+        if turn["role"] == "user":
+            prompts.append((boundary / PROASSIST_FPS, content))
+        else:
+            references.append(((boundary - 1) / PROASSIST_FPS, content, turn))
+
+    if not references:
+        return None
+
+    case_start = first_frame / PROASSIST_FPS
+    case_stop = references[-1][0]
+    targets = _proassist_targets(references, conversation_index, case_start, case_stop)
+    return EvaluationCase(
+        dataset="proassist", id=f"proassist:{video_uid}:{conversation_index}", clip_id=video_uid,
+        media=media, prompt="", targets=targets, start_s=case_start, stop_s=case_stop,
+        prompts=tuple((time_s, text) for time_s, text in prompts if time_s <= case_stop),
+    )
 
 
 def _proassist_case(
@@ -328,11 +411,22 @@ def _proassist_case(
         later_users = user_turns
     prompts = tuple((time_s, content) for _, time_s, content, _ in later_users)
 
-    assistant_times = [turn[1] for turn in assistant_turns]
+    references = [(time_s, content, turn) for _, time_s, content, turn in assistant_turns]
+    targets = _proassist_targets(references, conversation_index, case_start, case_stop)
+
+    case_id = f"proassist:{video_uid}:{conversation_index}"
+    return EvaluationCase(
+        dataset="proassist", id=case_id, clip_id=clip_id, media=media,
+        prompt=prompt, targets=targets, start_s=case_start, stop_s=case_stop, prompts=prompts,
+    )
+
+
+def _proassist_targets(references, conversation_index, case_start, case_stop) -> tuple[dict, ...]:
+    assistant_times = [turn[0] for turn in references]
     targets: list[dict[str, Any]] = []
-    for index, (_, time_s, content, turn) in enumerate(assistant_turns):
+    for index, (time_s, content, turn) in enumerate(references):
         target_start = case_start if index == 0 else (assistant_times[index - 1] + time_s) / 2.0
-        if index == len(assistant_turns) - 1:
+        if index == len(references) - 1:
             target_end = case_stop
         else:
             target_end = (time_s + assistant_times[index + 1]) / 2.0
@@ -344,12 +438,7 @@ def _proassist_case(
         )
         targets.append(target)
 
-    case_id = f"proassist:{video_uid}:{conversation_index}"
-    return EvaluationCase(
-        dataset="proassist", id=case_id, clip_id=clip_id, media=media,
-        prompt=prompt, targets=tuple(targets), start_s=case_start,
-        stop_s=case_stop, prompts=prompts,
-    )
+    return tuple(targets)
 
 
 def _holoassist_annotations(root: Path) -> list[Any]:
