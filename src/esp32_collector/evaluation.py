@@ -14,10 +14,11 @@ from uuid import uuid4
 
 import aiohttp
 
-from .evaluation_data import EvaluationCase, load_cases
+from .evaluation_data import EvaluationCase, PROASSIST_FPS, load_cases
 from .evaluation_view import EvaluationView
 from .events import MAX_EVENT_BYTES, ReturnEvents
 from .protocol import AudioFrame, TextInput, decode_packet, encode_audio, encode_frame, encode_stream_end
+from .proassist_source import SOURCE_SIDE, SOURCE_TIMELINE, source_videos, use_source_videos
 from .replay import NS, replay_samples
 
 
@@ -33,6 +34,8 @@ def case_metadata(case: EvaluationCase) -> dict:
     }
     if case.dataset == "proassist":
         metadata.update(subset=case.subset, split=case.split)
+        if case.media_timeline:
+            metadata["media_timeline"] = case.media_timeline
     return metadata
 
 
@@ -124,6 +127,8 @@ async def run_case(
                         if case.prompt:
                             await send_prompt(socket, case.start_s, case.prompt)
                         options = dict(replay_options or {})
+                        if case.media_timeline == SOURCE_TIMELINE:
+                            options["crop_video_side"] = options.pop("max_video_side", SOURCE_SIDE)
                         if case.prompts:
                             options["timed_prompts"] = case.prompts
                         playback_started_ns = monotonic_ns()
@@ -214,13 +219,39 @@ async def run_case(
 
 def selected_cases(args):
     split = getattr(args, "split", None)
-    cases = load_cases(args.dataset, args.manifest, split=split) if split else load_cases(args.dataset, args.manifest)
+    source_manifest = getattr(args, "proassist_source_manifest", None)
+    if source_manifest is not None:
+        videos = source_videos(source_manifest)
+        cases = load_cases(args.dataset, args.manifest, split=split, proassist_clip_ids=videos)
+        cases = (case for case in cases if case.subset == "holoassist")
+    else:
+        cases = load_cases(args.dataset, args.manifest, split=split) if split else load_cases(args.dataset, args.manifest)
     subset = getattr(args, "subset", None)
     if subset:
         cases = (case for case in cases if case.subset == subset)
-    if args.case_id:
+    case_list = getattr(args, "case_list", None)
+    if case_list is not None:
+        ids = [line.partition("#")[0].strip()
+               for line in case_list.expanduser().read_text(encoding="utf-8").splitlines()]
+        ids = [case_id for case_id in ids if case_id]
+        if not ids or len(ids) != len(set(ids)):
+            raise ValueError("--case-list must contain unique case IDs, one per line")
+        requested = set(ids)
+        available = {}
+        for case in cases:
+            if case.id in requested:
+                available[case.id] = case
+                if len(available) == len(ids):
+                    break
+        missing = requested - available.keys()
+        if missing:
+            raise ValueError(f"Case IDs unavailable for this selection: {', '.join(sorted(missing))}")
+        cases = (available[case_id] for case_id in ids)
+    elif args.case_id:
         cases = (case for case in cases if case.id == args.case_id)
-    return islice(cases, args.limit) if args.limit is not None else cases
+    if args.limit is not None:
+        cases = islice(cases, args.limit)
+    return use_source_videos(cases, videos) if source_manifest is not None else cases
 
 
 def read_records(source):
@@ -254,6 +285,8 @@ def resumable_attempts(output, cases, pipeline, replay_options=None):
             raise ValueError("Use a separate --output for a different dataset or pipeline")
         if cases[0].dataset == "proassist" and record.get("split") != cases[0].split:
             raise ValueError("Use a separate --output for a different ProAssist split")
+        if record.get("media_timeline") != cases[0].media_timeline:
+            raise ValueError("Use a separate --output for a different media timeline")
         if record.get("replay_options", {}) != (replay_options or {}):
             raise ValueError("Replay settings changed since the saved run. Use a new --output")
         if case_id in metadata and any(record.get(key) != value for key, value in metadata[case_id].items()):
@@ -266,7 +299,7 @@ def resumable_attempts(output, cases, pipeline, replay_options=None):
     return attempts, completed_modes, completed_settings
 
 
-async def check_adapter(client, publish_url, completed_modes, completed_settings, *, require_full):
+async def check_adapter(client, publish_url, completed_modes, completed_settings, *, require_full, minimum_fps=None):
     url = urlsplit(publish_url)
     health_url = url._replace(scheme="https" if url.scheme == "wss" else "http",
                               path=url.path.rsplit("/", 1)[0] + "/health", query="", fragment="").geturl()
@@ -280,6 +313,8 @@ async def check_adapter(client, publish_url, completed_modes, completed_settings
         raise ValueError("A named ProAssist split needs the full ProAssist model (mode=full)")
     if require_full and not health.get("settings"):
         raise ValueError("Update and restart the ProAssist adapter before running a named split")
+    if minimum_fps is not None and health["settings"].get("fps", 0) < minimum_fps:
+        raise ValueError(f"Restart the ProAssist adapter with --fps {minimum_fps:g} or higher for this replay")
     if completed_modes and completed_modes != {current_mode}:
         raise ValueError("The adapter mode differs from the saved run. Use a new --output for this mode")
     if completed_settings and completed_settings != {json.dumps(health.get("settings"), sort_keys=True)}:
@@ -292,7 +327,7 @@ async def run(args):
         raise ValueError("No evaluation cases matched")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     timeout = aiohttp.ClientTimeout(total=None, connect=10)
-    replay_options = {name: getattr(args, name) for name in ("replay_fps", "max_video_side")
+    replay_options = {name: getattr(args, name) for name in ("replay_fps", "max_video_side", "jpeg_quality")
                       if getattr(args, name, None) is not None}
     async with AsyncExitStack() as stack:
         output = stack.enter_context(args.output.open("a+b"))
@@ -314,7 +349,9 @@ async def run(args):
         client = await stack.enter_async_context(aiohttp.ClientSession(timeout=timeout))
         require_full = args.pipeline == "proassist" and cases[0].dataset == "proassist" and cases[0].split is not None
         if completed_modes or require_full:
-            await check_adapter(client, args.publish_url, completed_modes, completed_settings, require_full=require_full)
+            minimum_fps = args.replay_fps if require_full and cases[0].media_timeline == SOURCE_TIMELINE else None
+            await check_adapter(client, args.publish_url, completed_modes, completed_settings,
+                                require_full=require_full, minimum_fps=minimum_fps)
         # A killed writer can leave one partial JSON line. Keep all complete attempts.
         end = output.tell()
         output.truncate(end)
@@ -347,17 +384,22 @@ def main() -> None:
     for mode in (listing, runner):
         mode.add_argument("--dataset", required=True, choices=DATASETS)
         mode.add_argument("--manifest", required=True, type=Path)
-        mode.add_argument("--case-id")
+        selection = mode.add_mutually_exclusive_group()
+        selection.add_argument("--case-id")
+        selection.add_argument("--case-list", type=Path, help="Text file with one evaluation case ID per line")
         mode.add_argument("--limit", type=int)
         mode.add_argument("--split", choices=("train", "val", "test", "all"),
                           help="ProAssist dialogue split (default: test; all uses the legacy curated dialogues)")
         mode.add_argument("--subset", help="Limit ProAssist to one source dataset")
+        mode.add_argument("--proassist-source-manifest", type=Path,
+                          help="Use matching HoloAssist source videos and their presentation timestamps")
     runner.add_argument("--publish-url", required=True)
     runner.add_argument("--pipeline", required=True, choices=PIPELINES)
     runner.add_argument("--output", required=True, type=Path)
     runner.add_argument("--resume", action="store_true", help="Continue in the same JSONL, skipping completed cases")
     runner.add_argument("--replay-fps", type=float, help="Sample at most one video frame per interval before upload")
     runner.add_argument("--max-video-side", type=int, help="Resize uploaded video frames to this maximum side length")
+    runner.add_argument("--jpeg-quality", type=int, help="Encode upload JPEGs at this Pillow quality (1–100)")
     runner.add_argument("--audio-dir", type=Path, help="Save returned 24 kHz mono float32 PCM here")
     runner.add_argument("--settle-seconds", type=float, default=5.0, help="Time to wait for final replies")
     runner.add_argument("--view-port", type=int, help="Serve a read-only live view on localhost (0 picks a port)")
@@ -384,12 +426,13 @@ def main() -> None:
                 from .proassist_score import score_proassist
 
                 options = {"sts_model": args.sts_model} if args.sts_model is not None else {}
-                official = score_proassist(proassist, repo=args.proassist_repo, **options)
+                proassist_scores = score_proassist(proassist, repo=args.proassist_repo, **options)
             else:
-                official = None
+                proassist_scores = None
             report = score_records(records)
-            if official is not None:
-                report["proassist_official"] = official
+            if proassist_scores is not None:
+                key = "proassist_source" if proassist_scores.get("timeline") == SOURCE_TIMELINE else "proassist_official"
+                report[key] = proassist_scores
             report = json.dumps(report, indent=2, ensure_ascii=False)
             if args.output is None:
                 print(report)
@@ -398,6 +441,10 @@ def main() -> None:
             return
         if args.limit is not None and args.limit < 1:
             raise ValueError("--limit must be positive")
+        if args.proassist_source_manifest is not None and (
+            args.dataset != "proassist" or args.split == "all" or args.subset not in (None, "holoassist")
+        ):
+            raise ValueError("--proassist-source-manifest needs a named ProAssist split and the HoloAssist subset")
         if args.dataset == "proassist":
             args.split = None if args.split == "all" else args.split or "test"
         elif args.split is not None or args.subset is not None:
@@ -405,7 +452,8 @@ def main() -> None:
         args.manifest = args.manifest.expanduser()
         if args.mode == "list":
             for case in selected_cases(args):
-                print(f"{case.id}\t{case.clip_id}\t{len(case.targets)}")
+                duration = f"\t{case.stop_s - case.start_s:.3f}s" if case.media_timeline else ""
+                print(f"{case.id}\t{case.clip_id}\t{len(case.targets)}{duration}")
         else:
             parsed = urlsplit(args.publish_url)
             if parsed.scheme not in ("ws", "wss") or not parsed.hostname:
@@ -416,8 +464,15 @@ def main() -> None:
                 raise ValueError("--view-port must be between 0 and 65535")
             if args.replay_fps is not None and (not math.isfinite(args.replay_fps) or args.replay_fps <= 0):
                 raise ValueError("--replay-fps must be finite and positive")
+            if args.proassist_source_manifest is not None and args.replay_fps is None:
+                args.replay_fps = float(PROASSIST_FPS)
+            if (args.dataset == "proassist" and args.proassist_source_manifest is None
+                    and args.replay_fps is not None and args.replay_fps > PROASSIST_FPS):
+                raise ValueError("ProAssist Arrow only contains 2 fps. Use --proassist-source-manifest for higher fps")
             if args.max_video_side is not None and args.max_video_side < 1:
                 raise ValueError("--max-video-side must be positive")
+            if args.jpeg_quality is not None and not 1 <= args.jpeg_quality <= 100:
+                raise ValueError("--jpeg-quality must be between 1 and 100")
             args.output = args.output.expanduser()
             if args.audio_dir is not None:
                 args.audio_dir = args.audio_dir.expanduser()

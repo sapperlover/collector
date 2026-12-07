@@ -1,0 +1,3 @@
+# ProAssist HoloAssist test dialogues with locally available source videos.
+proassist:R061-15July-ATV:0
+proassist:R070-19July-Navvis:0

@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Collection
 
 
 DATASETS = ("ovo-bench", "holoassist", "proassist")
@@ -37,9 +37,12 @@ class EvaluationCase:
     prompts: tuple[tuple[float, str], ...] = ()
     subset: str | None = None
     split: str | None = None
+    media_timeline: str | None = None
 
 
-def load_cases(dataset: str, manifest: Path, *, split: str | None = None) -> Iterator[EvaluationCase]:
+def load_cases(
+    dataset: str, manifest: Path, *, split: str | None = None, proassist_clip_ids: Collection[str] | None = None,
+) -> Iterator[EvaluationCase]:
     """Yield evaluation cases from one curated manifest."""
     if dataset not in DATASETS:
         raise ValueError(f"Unknown dataset {dataset!r}; expected one of {', '.join(DATASETS)}")
@@ -56,7 +59,7 @@ def load_cases(dataset: str, manifest: Path, *, split: str | None = None) -> Ite
     elif dataset == "holoassist":
         yield from _load_holoassist(manifest_path, records)
     else:
-        yield from _load_proassist(manifest_path, records, split)
+        yield from _load_proassist(manifest_path, records, split, proassist_clip_ids)
 
 
 def _load_ovo(manifest_path: Path, records: list[Any]) -> Iterator[EvaluationCase]:
@@ -255,7 +258,9 @@ def _load_holoassist(manifest_path: Path, records: list[Any]) -> Iterator[Evalua
             )
 
 
-def _load_proassist(manifest_path: Path, records: list[Any], split: str | None) -> Iterator[EvaluationCase]:
+def _load_proassist(
+    manifest_path: Path, records: list[Any], split: str | None, clip_ids: Collection[str] | None,
+) -> Iterator[EvaluationCase]:
     root = manifest_path.parent
     dialog_cache: dict[Path, dict[str, dict[str, Any]]] = {}
     split_cache: dict[Path, dict] = {}
@@ -264,7 +269,7 @@ def _load_proassist(manifest_path: Path, records: list[Any], split: str | None) 
         if not isinstance(record, dict):
             raise ValueError(f"Invalid ProAssist manifest entry in {manifest_path}")
         video_uid = str(record.get("video_uid", "")).strip()
-        if not video_uid:
+        if not video_uid or (clip_ids is not None and video_uid not in clip_ids):
             continue
 
         dialog_path = _dialog_path(root, record)

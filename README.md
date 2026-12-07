@@ -144,7 +144,25 @@ PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" "$SCORE_PYTHON" -m esp32_collec
 
 ### 帧率、分辨率与系统测量
 
-给 `run` 添加 `--replay-fps 1 --max-video-side 384`，可以在发送前降低采样频率并等比缩小图像。省略这两个参数时沿用素材输入。ProAssist Arrow 的原始采样是 2 fps，高于 2 fps 的输入实验需要更高帧率的源素材。云端适配器仍按各自的模型采样策略处理收到的帧。
+给 `run` 添加 `--replay-fps 1 --max-video-side 384 --jpeg-quality 60`，可以在上传前调整采样频率、图像大小和 JPEG 压缩。JPEG 质量取 1–100，数值越低通常压缩越强，实际上传大小见报告的 `transport`。指定 JPEG 质量时，Arrow 中的 JPEG 会重新编码。省略质量参数时，MP4 使用 Pillow 的默认质量，Arrow 在无需缩放时直接发送原有 JPEG。
+
+#### ProAssist 原始视频小测集
+
+官方 ProAssist Arrow 每秒只有 2 帧。对已匹配到原始 HoloAssist MP4 的用例，`--proassist-source-manifest` 会在原视频上抽取新帧，并把 ProAssist 的用户提问与参考回复映射到对应原始帧的时间戳。原始视频模式默认中心裁剪为 384 × 384，`--max-video-side` 可修改正方形边长。运行前用同样的 `--fps 4` 启动云端 ProAssist。以这个固定小集比较不同帧率和画质时，每组使用独立输出目录。[ProAssist 预处理](https://github.com/pro-assist/ProAssist/blob/main/mmassist/datasets/utils/video_utils.py)
+
+小集来自 ProAssist HoloAssist 的官方 test 划分，共两段、129 条参考回复，原速播放约 11 分钟。给下方命令换用 `list` 并省略从 `--pipeline` 开始的运行参数，即可核对用例与时长。[小测集清单](benchmarks/proassist-holoassist-small-test.txt)
+
+```bash
+RUN_DIR="$EVENTS_DIR/proassist-holoassist-small-fps4-jpeg60"
+esp32-eval run --dataset proassist --split test --subset holoassist \
+  --manifest "$PROASSIST_MANIFEST" --proassist-source-manifest "$HOLOASSIST_MANIFEST" \
+  --case-list benchmarks/proassist-holoassist-small-test.txt \
+  --pipeline proassist --publish-url "$PROASSIST_PUBLISH_URL" \
+  --replay-fps 4 --jpeg-quality 60 --view-port 8091 --resume \
+  --output "$RUN_DIR/records.jsonl"
+```
+
+使用上一节的离线计分命令，输入替换为 `"$RUN_DIR/records.jsonl"`。原始视频的报告字段是 `proassist_source`，使用官方语义成本和时间窗，按原视频时间戳为发言做一对一匹配。比较高帧率实验时，可从相同 MP4 另跑一组 2 fps。复现发布的 2 fps 指标时，使用 Arrow 路径和 `proassist_official`。
 
 `report.json` 的 `transport` 汇总上传帧数、应用层字节、云端实际处理吞吐、队列丢帧和峰值队列深度。`telemetry` 记录上传相对播放计划的偏移、推理队列等待、推理耗时和回传延迟。媒体包字节包含应用协议帧头和媒体内容。实际链路流量和设备功耗需要在对应链路和设备上测量。`return_since_replay_start_ms` 使用本机时钟记录辅助实际回传的时刻，答案关联的素材帧时间用于内容和时点匹配。
 
