@@ -43,11 +43,15 @@ class Query:
 
 
 def answer_window(answer: Answer, query: Query) -> str:
+    return answer_frames(answer, query.frames, query.request.text)
+
+
+def answer_frames(answer: Answer, frames: Sequence[Frame], prompt: str) -> str:
     from PIL import Image
 
     with ExitStack() as stack:
         images = []
-        for frame in query.frames:
+        for frame in frames:
             try:
                 with Image.open(BytesIO(frame.jpeg), formats=("JPEG",)) as image:
                     if image.width * image.height > MAX_IMAGE_PIXELS:
@@ -55,7 +59,7 @@ def answer_window(answer: Answer, query: Query) -> str:
                     images.append(stack.enter_context(image.convert("RGB")))
             except (OSError, Image.DecompressionBombError) as error:
                 raise InvalidImage("Invalid JPEG in the sampled window") from error
-        return answer(images, query.request.text).strip()
+        return answer(images, prompt).strip()
 
 
 def create_app(answer: Answer, *, window_frames: int = 4, fps: float = 1.0,
@@ -228,10 +232,19 @@ def create_app(answer: Answer, *, window_frames: int = 4, fps: float = 1.0,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("window", "proactive"), default="window")
     parser.add_argument("--model", required=True, type=Path, help="Local Qwen multimodal checkpoint directory")
     parser.add_argument("--window-frames", type=int, default=4, help="Number of recent sampled frames per question")
-    parser.add_argument("--fps", type=positive_float, default=1.0, help="Sample one frame per source-time interval")
+    parser.add_argument("--fps", type=positive_float,
+                        help="Sample one frame per source-time interval (window: 1 fps, proactive: 2 fps)")
     parser.add_argument("--max-new-tokens", type=int, default=128)
+    parser.add_argument("--check-seconds", type=positive_float, default=1.0,
+                        help="Fallback interval between proactive checks")
+    parser.add_argument("--max-check-seconds", type=positive_float, default=4.0,
+                        help="Longest interval the planner may wait before its next check")
+    parser.add_argument("--history-turns", type=int, default=12, help="Recent dialogue turns retained in proactive mode")
+    parser.add_argument("--min-assist-gap", type=float, default=2.0,
+                        help="Minimum source-time gap between unsolicited replies")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18144)
@@ -240,6 +253,12 @@ def main():
         parser.error("--window-frames and --max-new-tokens must be positive")
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
+    if args.mode == "proactive" and (
+        not 0.5 <= args.check_seconds <= args.max_check_seconds or args.history_turns < 1
+        or not math.isfinite(args.min_assist_gap) or args.min_assist_gap < 0
+    ):
+        parser.error("Proactive checks require 0.5 <= --check-seconds <= --max-check-seconds, "
+                     "positive --history-turns and nonnegative --min-assist-gap")
     from .qwen_window import load_model
 
     model_path = args.model.expanduser().resolve()
@@ -249,8 +268,17 @@ def main():
         parser.exit(1, f"Could not load {model_path}: {error}\n")
     settings = {"model": str(model_path), "device": args.device, "max_new_tokens": args.max_new_tokens}
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    web.run_app(create_app(answer, window_frames=args.window_frames, fps=args.fps, settings=settings),
-                host=args.bind, port=args.port, access_log=None)
+    if args.mode == "proactive":
+        from .qwen_proactive import create_app as create_proactive_app
+
+        app = create_proactive_app(
+            answer, window_frames=args.window_frames, fps=args.fps or 2.0, check_seconds=args.check_seconds,
+            max_check_seconds=args.max_check_seconds, history_turns=args.history_turns,
+            min_assist_gap=args.min_assist_gap, settings=settings,
+        )
+    else:
+        app = create_app(answer, window_frames=args.window_frames, fps=args.fps or 1.0, settings=settings)
+    web.run_app(app, host=args.bind, port=args.port, access_log=None)
 
 
 if __name__ == "__main__":

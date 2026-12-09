@@ -171,7 +171,7 @@ class ReturnEvents:
                         local_metrics["transport_roundtrip_estimate"] = residual
             request_id = payload.get("request_id")
             milestone = None
-            if event["pipeline_id"] == "window" and event["type"] == "message":
+            if event["pipeline_id"] in ("window", "qwen-proactive") and event["type"] == "message":
                 milestone = "submit_to_answer"
             elif event["pipeline_id"] == "openglass" and event["type"] == "status" and isinstance(state, str):
                 milestone = {

@@ -19,11 +19,12 @@ from .evaluation_view import EvaluationView
 from .events import MAX_EVENT_BYTES, ReturnEvents
 from .protocol import AudioFrame, TextInput, decode_packet, encode_audio, encode_frame, encode_stream_end
 from .proassist_source import SOURCE_SIDE, SOURCE_TIMELINE, source_videos, use_source_videos
+from .qwen_proactive import MODE as PROACTIVE_MODE, PIPELINE_ID as PROACTIVE_PIPELINE_ID
 from .replay import NS, add_video_arguments, checkpoint_samples, replay_samples, uniform_samples, video_options
 from .window_adapter import PIPELINE_ID as WINDOW_PIPELINE_ID, WINDOW_MODE
 
 
-PIPELINES = ("dispider", "proassist", "openglass", WINDOW_PIPELINE_ID)
+PIPELINES = ("dispider", "proassist", "openglass", WINDOW_PIPELINE_ID, PROACTIVE_PIPELINE_ID)
 CHECKPOINT_MODE = "checkpoint"
 LAST_FRAME_MODE = "last-frame"
 UNIFORM_MODE = "uniform"
@@ -189,7 +190,7 @@ async def run_case(
                             await send_prompt(socket, case.stop_s, case.prompt)
                         elif window and case.prompt and case.stop_s is None:
                             await send_prompt(socket, frame_times[-1] / NS, case.prompt)
-                        if pipeline in ("dispider", "proassist", WINDOW_PIPELINE_ID):
+                        if pipeline in ("dispider", "proassist", WINDOW_PIPELINE_ID, PROACTIVE_PIPELINE_ID):
                             await socket.send_str(encode_stream_end(stream_id))
                             sent_end = True
                         with suppress(asyncio.TimeoutError):
@@ -379,6 +380,7 @@ async def run(args):
     timeout = aiohttp.ClientTimeout(total=None, connect=10)
     replay_options = video_options(args)
     window = args.pipeline == WINDOW_PIPELINE_ID
+    proactive = args.pipeline == PROACTIVE_PIPELINE_ID
     replay_mode = getattr(args, "replay_mode", "realtime")
     checkpoint = replay_mode != "realtime"
     last_frame = replay_mode == LAST_FRAME_MODE
@@ -437,11 +439,12 @@ async def run(args):
         client = await stack.enter_async_context(aiohttp.ClientSession(timeout=timeout))
         require_full = args.pipeline == "proassist" and cases[0].dataset == "proassist" and cases[0].split is not None
         checkpoint_window = None
-        if completed_modes or require_full or window:
+        if completed_modes or require_full or window or proactive:
             minimum_fps = args.replay_fps if require_full and cases[0].media_timeline == SOURCE_TIMELINE else None
+            required_mode = WINDOW_MODE if window else PROACTIVE_MODE if proactive else None
             health = await check_adapter(client, publish_url, completed_modes, completed_settings,
                                          require_full=require_full, minimum_fps=minimum_fps,
-                                         required_mode=WINDOW_MODE if window else None)
+                                         required_mode=required_mode)
             if checkpoint:
                 settings = health.get("settings") or {}
                 frames, fps = settings.get("window_frames"), settings.get("fps")

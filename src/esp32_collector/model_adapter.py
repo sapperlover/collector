@@ -4,7 +4,7 @@ import asyncio
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 from time import monotonic_ns
 from typing import Protocol
@@ -67,6 +67,8 @@ class InferenceResult:
     inference_ms: float
     answer: str
     reset_required: bool = False
+    associate_request: bool = True
+    status_fields: dict = field(default_factory=dict)
 
 
 class Model(Protocol):
@@ -117,7 +119,7 @@ def create_stream_app(
             event = dict(version=VERSION, type=event_type, stream_id=first.stream_id,
                          pipeline_id=pipeline_id, session_id=session_id, payload=payload)
             if result is not None:
-                if active_request_id is not None:
+                if active_request_id is not None and result.associate_request:
                     event["payload"] = {**payload, "request_id": active_request_id}
                 if work_unit == "frame":
                     event["frame_id"] = result.last_id
@@ -128,7 +130,7 @@ def create_stream_app(
         async def emit_result(result, queue_ms=None):
             count(count_field)
             status = dict(state=f"{work_unit}_processed", timestamp_s=result.timestamp_s,
-                          triggered=result.triggered, **mode_field)
+                          triggered=result.triggered, **mode_field, **result.status_fields)
             if queue_ms is not None:
                 status["queue_wait_ms"] = queue_ms
             await emit("status", status, result)
