@@ -46,19 +46,21 @@ def answer_window(answer: Answer, query: Query) -> str:
     return answer_frames(answer, query.frames, query.request.text)
 
 
-def answer_frames(answer: Answer, frames: Sequence[Frame], prompt: str) -> str:
+def frame_image(frame: Frame):
     from PIL import Image
 
+    try:
+        with Image.open(BytesIO(frame.jpeg), formats=("JPEG",)) as image:
+            if image.width * image.height > MAX_IMAGE_PIXELS:
+                raise InvalidImage("JPEG exceeds the pixel limit")
+            return image.convert("RGB")
+    except (OSError, Image.DecompressionBombError) as error:
+        raise InvalidImage("Invalid JPEG in the sampled window") from error
+
+
+def answer_frames(answer: Answer, frames: Sequence[Frame], prompt: str) -> str:
     with ExitStack() as stack:
-        images = []
-        for frame in frames:
-            try:
-                with Image.open(BytesIO(frame.jpeg), formats=("JPEG",)) as image:
-                    if image.width * image.height > MAX_IMAGE_PIXELS:
-                        raise InvalidImage("JPEG exceeds the pixel limit")
-                    images.append(stack.enter_context(image.convert("RGB")))
-            except (OSError, Image.DecompressionBombError) as error:
-                raise InvalidImage("Invalid JPEG in the sampled window") from error
+        images = [stack.enter_context(frame_image(frame)) for frame in frames]
         return answer(images, prompt).strip()
 
 
@@ -234,7 +236,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("window", "proactive"), default="window")
     parser.add_argument("--model", required=True, type=Path, help="Local Qwen multimodal checkpoint directory")
-    parser.add_argument("--window-frames", type=int, default=4, help="Number of recent sampled frames per question")
+    parser.add_argument("--window-frames", type=int, default=4,
+                        help="Recent frames per window, or input queue depth in proactive KV mode")
     parser.add_argument("--fps", type=positive_float,
                         help="Sample one frame per source-time interval (window: 1 fps, proactive: 2 fps)")
     parser.add_argument("--max-new-tokens", type=int, default=128)
@@ -245,6 +248,10 @@ def main():
     parser.add_argument("--history-turns", type=int, default=12, help="Recent dialogue turns retained in proactive mode")
     parser.add_argument("--min-assist-gap", type=float, default=2.0,
                         help="Minimum source-time gap between unsolicited replies")
+    parser.add_argument("--proactive-context", choices=("kv", "window"), default="kv",
+                        help="Use incremental Qwen3-VL KV prefill or recent-frame prompting in proactive mode")
+    parser.add_argument("--kv-cache-tokens", type=int, default=4096,
+                        help="Persistent visual-prefix token budget in proactive KV mode")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18144)
@@ -259,11 +266,23 @@ def main():
     ):
         parser.error("Proactive checks require 0.5 <= --check-seconds <= --max-check-seconds, "
                      "positive --history-turns and nonnegative --min-assist-gap")
-    from .qwen_window import load_model
-
+    if args.mode == "proactive" and args.proactive_context == "kv" and args.kv_cache_tokens < 1:
+        parser.error("--kv-cache-tokens must be positive")
     model_path = args.model.expanduser().resolve()
+    answer = kv_cache = None
     try:
-        answer = load_model(model_path, device=args.device, max_new_tokens=args.max_new_tokens)
+        if args.mode == "proactive" and args.proactive_context == "kv":
+            from .qwen_kv import load_kv_model
+            from .qwen_proactive import PLANNER_PROMPT
+
+            kv_cache = load_kv_model(
+                model_path, device=args.device, system_prompt=PLANNER_PROMPT,
+                token_budget=args.kv_cache_tokens, max_new_tokens=args.max_new_tokens,
+            )
+        else:
+            from .qwen_window import load_model
+
+            answer = load_model(model_path, device=args.device, max_new_tokens=args.max_new_tokens)
     except (ImportError, OSError, ValueError, RuntimeError) as error:
         parser.exit(1, f"Could not load {model_path}: {error}\n")
     settings = {"model": str(model_path), "device": args.device, "max_new_tokens": args.max_new_tokens}
@@ -274,7 +293,7 @@ def main():
         app = create_proactive_app(
             answer, window_frames=args.window_frames, fps=args.fps or 2.0, check_seconds=args.check_seconds,
             max_check_seconds=args.max_check_seconds, history_turns=args.history_turns,
-            min_assist_gap=args.min_assist_gap, settings=settings,
+            min_assist_gap=args.min_assist_gap, kv_cache=kv_cache, settings=settings,
         )
     else:
         app = create_app(answer, window_frames=args.window_frames, fps=args.fps or 1.0, settings=settings)

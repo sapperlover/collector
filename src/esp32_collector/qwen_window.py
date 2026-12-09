@@ -12,9 +12,7 @@ if TYPE_CHECKING:
 MODEL_TYPES = {"qwen2_5_vl", "qwen3_vl", "qwen3_5"}
 
 
-def load_model(
-    model_path: Path, *, device: str, max_new_tokens: int,
-) -> Callable[[Sequence["Image"], str], str]:
+def load_checkpoint(model_path: Path, *, device: str, model_types=MODEL_TYPES):
     if not (model_path / "config.json").is_file():
         raise ValueError("Expected a local checkpoint directory containing config.json")
 
@@ -30,12 +28,21 @@ def load_model(
             dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     local = {"local_files_only": True, "trust_remote_code": False}
     config = AutoConfig.from_pretrained(model_path, **local)
-    if config.model_type not in MODEL_TYPES:
+    if config.model_type not in model_types:
         raise ValueError(f"Unsupported checkpoint type {config.model_type!r}")
     processor = AutoProcessor.from_pretrained(model_path, **local)
     model = AutoModelForImageTextToText.from_pretrained(
         model_path, config=config, device_map={"": target}, dtype=dtype, use_safetensors=True, **local,
     ).eval()
+    return model, processor, target
+
+
+def load_model(
+    model_path: Path, *, device: str, max_new_tokens: int,
+) -> Callable[[Sequence["Image"], str], str]:
+    import torch
+
+    model, processor, target = load_checkpoint(model_path, device=device)
     generation = deepcopy(model.generation_config)
     generation.do_sample = False
     generation.temperature = 1.0
@@ -43,7 +50,7 @@ def load_model(
     generation.top_k = 50
     generation.max_new_tokens = max_new_tokens
     template = {"add_vision_id": True}
-    if config.model_type == "qwen3_5":
+    if model.config.model_type == "qwen3_5":
         template["enable_thinking"] = False
 
     def answer(frames: Sequence["Image"], question: str) -> str:

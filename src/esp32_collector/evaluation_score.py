@@ -102,8 +102,10 @@ def score_records(records: Iterable[dict]) -> dict:
             if event["type"] == "metric":
                 key = dataset, pipeline, payload["stage"], payload["name"], payload["unit"]
                 measurements[key].append(payload["value"])
-            if event["type"] == "status" and "queue_wait_ms" in payload:
-                measurements[(dataset, pipeline, "adapter", "queue_wait_ms", "ms")].append(payload["queue_wait_ms"])
+            if event["type"] == "status":
+                for name in ("queue_wait_ms", "kv_prefill_ms_since_check"):
+                    if name in payload:
+                        measurements[(dataset, pipeline, "adapter", name, "ms")].append(payload[name])
             if event["type"] == "message" and record.get("playback_started_mono_ns") is not None:
                 received_ns = event.get("received_mono_ns")
                 if received_ns is not None:

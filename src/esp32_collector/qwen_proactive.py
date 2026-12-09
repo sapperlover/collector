@@ -8,7 +8,7 @@ from time import perf_counter
 
 from .model_adapter import Frame, InferenceResult, InvalidImage, create_stream_app
 from .replay import frame_interval_ns
-from .window_adapter import Answer, answer_frames
+from .window_adapter import Answer, answer_frames, frame_image
 
 
 PIPELINE_ID = "qwen-proactive"
@@ -64,10 +64,13 @@ def parse_plan(text: str, *, fallback: float, maximum: float) -> Plan | None:
 
 class ProactiveStream:
     def __init__(
-        self, answer: Answer, *, window_frames: int, fps: float, check_seconds: float,
-        max_check_seconds: float, history_turns: int, min_assist_gap: float,
+        self, answer: Answer | None, *, window_frames: int, fps: float, check_seconds: float,
+        max_check_seconds: float, history_turns: int, min_assist_gap: float, kv_cache=None,
     ):
+        if (answer is None) == (kv_cache is None):
+            raise ValueError("Provide either a window model or a visual KV cache")
         self.answer = answer
+        self.kv_cache = kv_cache
         self.sample_interval_ns = frame_interval_ns(fps)
         self.check_seconds = check_seconds
         self.max_check_seconds = max_check_seconds
@@ -86,6 +89,10 @@ class ProactiveStream:
         self.focus = self.state = ""
         self.last_assistance = ""
         self.last_reply_at = -math.inf
+        self.first_cached_frame = None
+        self.prefill_ms = 0.0
+        if self.kv_cache is not None:
+            self.kv_cache.reset()
 
     def append_user_message(self, text: str):
         self.history.append({"role": "user", "text": text})
@@ -97,6 +104,14 @@ class ProactiveStream:
         if slot <= self.last_slot:
             return None
         self.last_slot = slot
+        if self.kv_cache is not None:
+            started = perf_counter()
+            with frame_image(frame) as image:
+                rollover = self.kv_cache.append_frame(image, timestamp_s)
+            self.prefill_ms += (perf_counter() - started) * 1000
+            if self.first_cached_frame is None or rollover:
+                self.frames.clear()
+                self.first_cached_frame = frame.frame_id
         self.frames.append((frame, timestamp_s))
         if timestamp_s < self.next_check_at and not self.new_user_turn:
             return None
@@ -109,13 +124,22 @@ class ProactiveStream:
             "dialogue": list(self.history),
             "pending_user_message": self.pending_user,
         }
-        prompt = f"{PLANNER_PROMPT}\n{json.dumps(context, ensure_ascii=False)}"
+        context_text = json.dumps(context, ensure_ascii=False)
         started = perf_counter()
-        try:
-            raw = answer_frames(self.answer, frames, prompt)
-        except InvalidImage:
-            self.frames.clear()
-            raise
+        cache_stats = {}
+        if self.kv_cache is not None:
+            raw = self.kv_cache.plan(context_text)
+            cache_stats = {
+                "kv_tokens": self.kv_cache.tokens, "kv_frames_prefilled": self.kv_cache.frames_prefilled,
+                "kv_rollovers": self.kv_cache.rollovers, "kv_prefill_ms_since_check": self.prefill_ms,
+            }
+            self.prefill_ms = 0.0
+        else:
+            try:
+                raw = answer_frames(self.answer, frames, f"{PLANNER_PROMPT}\n{context_text}")
+            except InvalidImage:
+                self.frames.clear()
+                raise
 
         plan = parse_plan(raw, fallback=self.check_seconds, maximum=self.max_check_seconds)
         self.new_user_turn = False
@@ -133,11 +157,11 @@ class ProactiveStream:
             self.history.append({"role": "assistant", "text": reply})
             self.last_reply_at = timestamp_s
         return InferenceResult(
-            frames[0].frame_id, frame.frame_id, timestamp_s, None, bool(reply),
+            self.first_cached_frame or frames[0].frame_id, frame.frame_id, timestamp_s, None, bool(reply),
             (perf_counter() - started) * 1000, reply,
             associate_request=action == "reply",
             status_fields={"decision": action, "plan_valid": plan is not None,
-                           "next_check_s": delay, "focus": self.focus},
+                           "next_check_s": delay, "focus": self.focus, **cache_stats},
         )
 
     def select_reply(self, plan: Plan, timestamp_s: float) -> tuple[str, str]:
@@ -154,17 +178,20 @@ class ProactiveStream:
 
 
 def create_app(
-    answer: Answer, *, window_frames: int = 4, fps: float = 2.0, check_seconds: float = 1.0,
+    answer: Answer | None, *, window_frames: int = 4, fps: float = 2.0, check_seconds: float = 1.0,
     max_check_seconds: float = 4.0, history_turns: int = 12, min_assist_gap: float = 2.0,
-    settings: dict | None = None,
+    kv_cache=None, settings: dict | None = None,
 ):
     planner_settings = dict(
         window_frames=window_frames, fps=fps, check_seconds=check_seconds,
         max_check_seconds=max_check_seconds, history_turns=history_turns, min_assist_gap=min_assist_gap,
     )
-    model = ProactiveStream(answer, **planner_settings)
+    model = ProactiveStream(answer, kv_cache=kv_cache, **planner_settings)
+    context_settings = {"proactive_context": "window"}
+    if kv_cache is not None:
+        context_settings = {"proactive_context": "kv", "kv_cache_tokens": kv_cache.token_budget}
     return create_stream_app(
         model, pipeline_id=PIPELINE_ID, frame_buffer=window_frames, work_unit="window",
         count_field="windows", score_name="planner_score", score_unit="probability", mode=MODE,
-        settings={**(settings or {}), **planner_settings},
+        settings={**(settings or {}), **planner_settings, **context_settings},
     )

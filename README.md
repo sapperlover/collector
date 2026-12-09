@@ -391,19 +391,21 @@ ActiveEye 表 3 使用 384 × 384、4 fps 的固定采样上传，并在视觉�
 
 ### Qwen 主动辅助与 ProAssist 评测
 
-Qwen 主动模式按源视频时间触发检查。每次用最近的画面、对话和任务摘要，让 Qwen 决定等待、回应用户或主动提供帮助，并指定下次检查的间隔和要观察的内容。新用户消息进入同一会话，并触发下一次有画面的检查。首版采用滑窗和文本摘要，采集帧率由回放参数固定。[Foresight](https://arxiv.org/abs/2610.03123)
+Qwen 主动模式按源视频时间触发检查。每次根据已看到的画面、对话和任务摘要决定等待、回应用户或主动提供帮助，并指定下次检查的间隔和要观察的内容。新用户消息进入同一会话，并触发下一次有画面的检查。采集帧率由回放参数固定。[Foresight](https://arxiv.org/abs/2610.03123)
+
+主动模式默认使用 Qwen3-VL 增量 KV。每张入选的图片只做一次视觉编码并写入会话缓存。检查时复用缓存，生成结束后移除临时计划的 token。达到 `--kv-cache-tokens` 的常驻预算后开始新的视觉缓存段，对话和任务摘要继续传递。临时检查的提示与输出另占一部分上下文。采集仍在后台接收并排队，缓存写入与检查由同一推理线程执行。可用 `--proactive-context window` 跑先前的滑窗对照。
 
 云端运行以下命令，`QWEN_MODEL` 指向本地权重。通过现有 SSH 隧道访问对应端口。
 
 ```bash
 esp32-window --mode proactive --model "$QWEN_MODEL" --port 18144 \
-  --fps 2 --window-frames 4 --check-seconds 1 --max-check-seconds 4
+  --fps 2 --window-frames 4 --check-seconds 1 --max-check-seconds 4 --kv-cache-tokens 4096
 ```
 
 本机运行公开 test 中的 HoloAssist 小测集，使用 ProAssist 原有的 2 fps Arrow 和用户对话时间。示例用本机端口 28144 转发云端 18144。
 
 ```bash
-RUN_DIR="$EVENTS_DIR/qwen-proactive-proassist-small"
+RUN_DIR="$EVENTS_DIR/qwen-proactive-proassist-small-kv"
 "$VENV/bin/esp32-eval" run --dataset proassist --split test --subset holoassist \
   --manifest "$PROASSIST_MANIFEST" --case-list benchmarks/proassist-holoassist-small-test.txt \
   --pipeline qwen-proactive --publish-url ws://127.0.0.1:28144/ingest \
@@ -411,7 +413,7 @@ RUN_DIR="$EVENTS_DIR/qwen-proactive-proassist-small"
 "$VENV/bin/esp32-eval" score "$RUN_DIR/records.jsonl" --quick --output "$RUN_DIR/quick-report.json"
 ```
 
-使用前面的 ProAssist 离线评分命令对 `"$RUN_DIR/records.jsonl"` 计分，可得到 `proassist_official`。按原视频时间测试时可增加 `--proassist-source-manifest` 并用 `proassist_source` 比较。日志中的 `window_processed` 记录发言决策、下一次检查间隔和关注内容。主动发言关联所见的帧，回应用户的消息还关联请求 ID。
+使用前面的 ProAssist 离线评分命令对 `"$RUN_DIR/records.jsonl"` 计分，可得到 `proassist_official`。按原视频时间测试时可增加 `--proassist-source-manifest` 并用 `proassist_source` 比较。日志中的 `window_processed` 记录发言决策、下一次检查间隔、已写入缓存的帧数和缓存换段次数。报告的 `kv_prefill_ms_since_check` 统计两次检查之间的累计预填充耗时，`window_inference` 记录检查耗时。主动发言关联所见的帧，回应用户的消息还关联请求 ID。
 
 主动模式沿用 `EvaluationCase` 的视频、定时用户消息和目标定义，也接受 OVO-Bench 与 HoloAssist 回放。增加新的主动辅助数据集时，按该数据集的输入时点和计分规则接入。
 
