@@ -52,6 +52,7 @@ def score_records(records: Iterable[dict]) -> dict:
 
     for record in records:
         dataset, pipeline = record["dataset"], record["pipeline"]
+        replay_mode = record.get("replay_options", {}).get("replay_mode", "realtime")
         status = record["status"]
         statuses[status] += 1
         targets = record["targets"]
@@ -111,17 +112,18 @@ def score_records(records: Iterable[dict]) -> dict:
             for name in ("capture_to_return_ms", "upload_to_return_ms", "submit_to_return_ms"):
                 if name in event:
                     measurements[(dataset, pipeline, event["type"], name, "ms")].append(event[name])
-        for timestamp_ns, upload_offset_ns in zip(frame_times, record.get("frame_upload_offsets_ns", ())):
-            due_ns = timestamp_ns - round(record["start_s"] * 1e9)
-            measurements[(dataset, pipeline, "replay", "upload_schedule_delay_ms", "ms")].append(
-                (upload_offset_ns - due_ns) / 1e6,
-            )
+        if replay_mode == "realtime":
+            for timestamp_ns, upload_offset_ns in zip(frame_times, record.get("frame_upload_offsets_ns", ())):
+                due_ns = timestamp_ns - round(record["start_s"] * 1e9)
+                measurements[(dataset, pipeline, "replay", "upload_schedule_delay_ms", "ms")].append(
+                    (upload_offset_ns - due_ns) / 1e6,
+                )
         stats = record.get("stats", {})
         for name, value in stats.items():
             if name.endswith("_ms") and value is not None:
                 measurements[(dataset, pipeline, "case", name, "ms")].append(value)
         if stats.get("replay_ms") and stats.get("media_packet_bytes") is not None:
-            totals = transport[(dataset, pipeline)]
+            totals = transport[(dataset, pipeline, replay_mode)]
             totals["cases"] += 1
             for name in ("frames_sent", "media_packet_bytes", "image_payload_bytes", "replay_ms"):
                 totals[name] += stats[name]
@@ -132,7 +134,7 @@ def score_records(records: Iterable[dict]) -> dict:
                 totals["adapter_max_queue_depth"] = max(
                     totals["adapter_max_queue_depth"], stats.get("adapter_max_queue_depth") or 0,
                 )
-                for name in ("adapter_frames_processed", "adapter_windows", "adapter_stream_ms"):
+                for name in ("adapter_frames_processed", "adapter_frames_sampled", "adapter_windows", "adapter_stream_ms"):
                     if stats.get(name) is not None:
                         totals[name] += stats[name]
 
@@ -159,10 +161,14 @@ def score_records(records: Iterable[dict]) -> dict:
                               samples=len(values), mean=sum(values) / len(values), p50=median(values),
                               p95=ordered[math.ceil(0.95 * len(values)) - 1]))
     transport_rows = []
-    for (dataset, pipeline), totals in sorted(transport.items()):
+    for (dataset, pipeline, replay_mode), totals in sorted(transport.items()):
+        row = dict(dataset=dataset, pipeline=pipeline, **totals)
+        if replay_mode != "realtime":
+            row.update(replay_mode=replay_mode, media_bytes_per_question=totals["media_packet_bytes"] / totals["cases"])
+            transport_rows.append(row)
+            continue
         replay_s = totals["replay_ms"] / 1000
-        row = dict(dataset=dataset, pipeline=pipeline, **totals,
-                   upload_fps=totals["frames_sent"] / replay_s,
+        row.update(upload_fps=totals["frames_sent"] / replay_s,
                    media_packet_bps=totals["media_packet_bytes"] * 8 / replay_s)
         if totals["adapter_stream_ms"] > 0:
             elapsed_s = totals["adapter_stream_ms"] / 1000

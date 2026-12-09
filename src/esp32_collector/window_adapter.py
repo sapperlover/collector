@@ -1,0 +1,257 @@
+"""Answer questions from a bounded window of the video stream."""
+
+import argparse
+import asyncio
+from collections import Counter, deque
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from dataclasses import dataclass
+from io import BytesIO
+import logging
+import math
+from pathlib import Path
+import sys
+from time import monotonic_ns
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from aiohttp import WSMsgType, web
+
+from .collector import SOCKET_ERRORS, close_socket, positive_float
+from .model_adapter import Frame, InvalidImage, MAX_IMAGE_PIXELS, MAX_MEDIA_MESSAGE, SEND_TIMEOUT
+from .protocol import VERSION, TextInput, decode_input, decode_packet, stream_identity
+from .replay import NS, frame_interval_ns
+
+if TYPE_CHECKING:
+    from PIL.Image import Image
+
+
+LOGGER = logging.getLogger(__name__)
+PIPELINE_ID = "window"
+WINDOW_MODE = "recent-window"
+PENDING_QUERIES = 4
+COUNTERS = ("frames_received", "frames_sampled", "frames_invalid", "frames_dropped", "windows", "answers", "errors")
+Answer = Callable[[Sequence["Image"], str], str]
+
+
+@dataclass(frozen=True)
+class Query:
+    request: TextInput
+    frames: tuple[Frame, ...]
+    received_ns: int
+
+
+def answer_window(answer: Answer, query: Query) -> str:
+    from PIL import Image
+
+    with ExitStack() as stack:
+        images = []
+        for frame in query.frames:
+            try:
+                with Image.open(BytesIO(frame.jpeg), formats=("JPEG",)) as image:
+                    if image.width * image.height > MAX_IMAGE_PIXELS:
+                        raise InvalidImage("JPEG exceeds the pixel limit")
+                    images.append(stack.enter_context(image.convert("RGB")))
+            except (OSError, Image.DecompressionBombError) as error:
+                raise InvalidImage("Invalid JPEG in the sampled window") from error
+        return answer(images, query.request.text).strip()
+
+
+def create_app(answer: Answer, *, window_frames: int = 4, fps: float = 1.0,
+               settings: dict | None = None) -> web.Application:
+    def configuration(size, rate):
+        if not 1 <= size <= sys.maxsize:
+            raise ValueError("window_frames must be a positive frame count")
+        if not math.isfinite(rate) or rate <= 0:
+            raise ValueError("fps must be finite and positive")
+        return {"mode": WINDOW_MODE, "settings": {**(settings or {}), "window_frames": size, "fps": rate}}
+
+    configuration(window_frames, fps)
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=PIPELINE_ID)
+    active: web.WebSocketResponse | None = None
+    busy = asyncio.Lock()
+    totals = Counter(dict.fromkeys(COUNTERS, 0))
+
+    def stream_config(request):
+        try:
+            return configuration(int(request.query.get("window_frames", window_frames)),
+                                 float(request.query.get("fps", fps)))
+        except ValueError as error:
+            raise web.HTTPBadRequest(text=str(error)) from error
+
+    async def health(request):
+        config = stream_config(request)
+        return web.json_response({"ready": True, "connected": active is not None, **config, **totals})
+
+    async def ingest(request):
+        nonlocal active
+        config = stream_config(request)
+        interval_ns = frame_interval_ns(config["settings"]["fps"])
+        if busy.locked():
+            raise web.HTTPServiceUnavailable(text="Window adapter already has an active stream")
+        async with busy:
+            socket = web.WebSocketResponse(heartbeat=20, compress=False, timeout=SEND_TIMEOUT,
+                                           max_msg_size=MAX_MEDIA_MESSAGE)
+            await socket.prepare(request)
+            active = socket
+            loop = asyncio.get_running_loop()
+            counts = Counter(dict.fromkeys(COUNTERS, 0))
+            frames: deque[Frame] = deque(maxlen=config["settings"]["window_frames"])
+            pending: asyncio.Queue[Query | None] = asyncio.Queue(PENDING_QUERIES + 1)
+            max_queue_depth = 0
+            session_id = uuid4().hex
+            stream_id = None
+            first_received_ns = monotonic_ns()
+            last_id, last_ns = 0, -1
+
+            def count(key):
+                counts[key] += 1
+                totals[key] += 1
+
+            async def emit(event_type, payload, query=None):
+                event = dict(version=VERSION, type=event_type, stream_id=stream_id,
+                             pipeline_id=PIPELINE_ID, session_id=session_id, payload=payload)
+                if query is not None:
+                    event.update(frame_start_id=query.frames[0].frame_id, frame_end_id=query.frames[-1].frame_id)
+                    event["payload"] = {**payload, "request_id": query.request.request_id}
+                await asyncio.wait_for(socket.send_json(event), timeout=SEND_TIMEOUT)
+
+            async def bind(incoming):
+                nonlocal stream_id
+                if stream_id is None:
+                    stream_id = incoming
+                    await emit("status", {"state": "ready", **config})
+                elif incoming != stream_id:
+                    raise ValueError("Stream identity changed")
+
+            async def infer():
+                try:
+                    while (query := await pending.get()) is not None:
+                        started_ns = monotonic_ns()
+                        await emit("status", {"state": "input_applied"}, query)
+                        inference_started_ns = monotonic_ns()
+                        try:
+                            text = await loop.run_in_executor(executor, answer_window, answer, query)
+                        except InvalidImage as error:
+                            count("errors")
+                            await emit("status", {"state": "input_rejected", "detail": str(error)}, query)
+                            continue
+                        except Exception:
+                            count("errors")
+                            LOGGER.exception("Window inference failed")
+                            await emit("status", {"state": "inference_error", "detail": "See adapter log"}, query)
+                            continue
+                        elapsed_ms = (monotonic_ns() - inference_started_ns) / 1e6
+                        count("windows")
+                        timestamp_s = query.frames[-1].timestamp_ns / NS
+                        await emit("status", {"state": "window_processed", "timestamp_s": timestamp_s,
+                                              "frame_count": len(query.frames),
+                                              "queue_wait_ms": (started_ns - query.received_ns) / 1e6}, query)
+                        await emit("metric", {"stage": "model", "name": "window_inference",
+                                              "unit": "ms", "value": elapsed_ms}, query)
+                        if text:
+                            count("answers")
+                            await emit("message", {"text": text, "timestamp_s": timestamp_s}, query)
+                except SOCKET_ERRORS:
+                    await close_socket(socket, SEND_TIMEOUT, drain=False)
+
+            worker = asyncio.create_task(infer())
+            try:
+                async for message in socket:
+                    try:
+                        if message.type == WSMsgType.BINARY:
+                            header, body = decode_packet(message.data)
+                            if header.get("kind") == "audio":
+                                continue
+                            frame = Frame.from_media(header, body)
+                            if frame.frame_id <= last_id or frame.timestamp_ns <= last_ns:
+                                raise ValueError("Frame order changed")
+                            await bind(frame.stream_id)
+                            last_id, last_ns = frame.frame_id, frame.timestamp_ns
+                            count("frames_received")
+                            if not frames or last_ns // interval_ns > frames[-1].timestamp_ns // interval_ns:
+                                frames.append(frame)
+                                count("frames_sampled")
+                        elif message.type == WSMsgType.TEXT:
+                            received_ns = monotonic_ns()
+                            control = decode_input(message.data)
+                            if control.get("type") == "input.end":
+                                if not frames or stream_identity(control) != stream_id:
+                                    raise ValueError("Invalid end-of-stream marker")
+                                pending.put_nowait(None)
+                                await worker
+                                await emit("status", {"state": "stream_finished", "scope": "stream",
+                                                      "max_queue_depth": max_queue_depth,
+                                                      "adapter_stream_ms": (monotonic_ns() - first_received_ns) / 1e6,
+                                                      **counts})
+                                break
+                            question = TextInput.from_event(control)
+                            await bind(question.stream_id)
+                            if not frames or pending.qsize() >= PENDING_QUERIES:
+                                detail = "No video frame received yet" if not frames else "Question queue is full"
+                                await emit("status", {"state": "input_rejected", "request_id": question.request_id,
+                                                      "detail": detail})
+                                continue
+                            # Capture the window before reading any more frames from the socket.
+                            pending.put_nowait(Query(question, tuple(frames), received_ns))
+                            max_queue_depth = max(max_queue_depth, pending.qsize())
+                    except (ValueError, RecursionError):
+                        if message.type == WSMsgType.BINARY:
+                            count("frames_invalid")
+                        else:
+                            await socket.close(code=1008, message=b"Invalid input message", drain=False)
+                            break
+            except SOCKET_ERRORS:
+                pass
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+                active = None
+                await close_socket(socket, SEND_TIMEOUT, drain=False)
+            return socket
+
+    async def shutdown(_app):
+        if active is not None:
+            await close_socket(active, SEND_TIMEOUT, code=1001, drain=False)
+
+    async def cleanup(_app):
+        await asyncio.to_thread(executor.shutdown)
+
+    app = web.Application()
+    app.router.add_get("/health", health)
+    app.router.add_get("/ingest", ingest)
+    app.on_shutdown.append(shutdown)
+    app.on_cleanup.append(cleanup)
+    return app
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True, type=Path, help="Local Qwen multimodal checkpoint directory")
+    parser.add_argument("--window-frames", type=int, default=4, help="Number of recent sampled frames per question")
+    parser.add_argument("--fps", type=positive_float, default=1.0, help="Sample one frame per source-time interval")
+    parser.add_argument("--max-new-tokens", type=int, default=128)
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--bind", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=18144)
+    args = parser.parse_args()
+    if not 1 <= args.window_frames <= sys.maxsize or args.max_new_tokens < 1:
+        parser.error("--window-frames and --max-new-tokens must be positive")
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
+    from .qwen_window import load_model
+
+    model_path = args.model.expanduser().resolve()
+    try:
+        answer = load_model(model_path, device=args.device, max_new_tokens=args.max_new_tokens)
+    except (ImportError, OSError, ValueError, RuntimeError) as error:
+        parser.exit(1, f"Could not load {model_path}: {error}\n")
+    settings = {"model": str(model_path), "device": args.device, "max_new_tokens": args.max_new_tokens}
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    web.run_app(create_app(answer, window_frames=args.window_frames, fps=args.fps, settings=settings),
+                host=args.bind, port=args.port, access_log=None)
+
+
+if __name__ == "__main__":
+    main()

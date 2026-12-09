@@ -23,7 +23,7 @@ from .protocol import (
     AUDIO_QUEUE_SIZE, AUDIO_RATE, MAX_INPUT_BYTES, AudioFrame, TextInput,
     decode_frame, decode_packet, encode_audio, encode_frame,
 )
-from .replay import replay_samples, resolve_replay
+from .replay import add_video_arguments, frame_interval_ns, replay_samples, resolve_replay, transform_jpeg, video_options
 
 
 LOGGER = logging.getLogger(__name__)
@@ -47,6 +47,10 @@ class Settings:
     events_log: Path | None = None
     audio_url: str | None = None
     replay_path: Path | None = None
+    mjpeg_fps: float | None = None
+    replay_fps: float | None = None
+    max_video_side: int | None = None
+    jpeg_quality: int | None = None
 
 
 class FrameHub:
@@ -77,8 +81,9 @@ class FrameHub:
         finally:
             del self.queues[queue]
 
-    def publish(self, jpeg: bytes, camera_timestamp: str | None, *, timestamp_ns: int | None = None) -> None:
-        self.last_capture_ns = monotonic_ns()
+    def publish(self, jpeg: bytes, camera_timestamp: str | None, *, timestamp_ns: int | None = None,
+                capture_ns: int | None = None) -> None:
+        self.last_capture_ns = monotonic_ns() if capture_ns is None else capture_ns
         if timestamp_ns is None:
             timestamp_ns = self.last_capture_ns - self.started_ns
         timestamp_ns = max(timestamp_ns, self.last_timestamp_ns + 1)
@@ -231,10 +236,22 @@ async def camera_frames(
 
 async def collect(client: aiohttp.ClientSession, settings: Settings, hub: FrameHub) -> None:
     backoff = RETRY_MIN
+    interval_ns = frame_interval_ns(settings.mjpeg_fps) if settings.mjpeg_fps is not None else None
+    last_slot = -1
+    transform = settings.max_video_side is not None or settings.jpeg_quality is not None
     while True:
         try:
             async for jpeg, camera_timestamp in camera_frames(client, settings):
-                hub.publish(jpeg, camera_timestamp)
+                captured_ns = monotonic_ns()
+                if interval_ns is not None:
+                    slot = (captured_ns - hub.started_ns) // interval_ns
+                    if slot == last_slot:
+                        continue
+                    last_slot = slot
+                if transform:
+                    jpeg = await asyncio.to_thread(transform_jpeg, jpeg, settings.max_frame_bytes,
+                                                   settings.max_video_side, settings.jpeg_quality)
+                hub.publish(jpeg, camera_timestamp, capture_ns=captured_ns)
                 backoff = RETRY_MIN
             LOGGER.info("Camera stream ended; reconnecting")
         except (aiohttp.ClientError, OSError, asyncio.TimeoutError, EOFError, ValueError) as error:
@@ -538,7 +555,8 @@ def create_app(settings: Settings) -> web.Application:
         replay_state = "playing"
         try:
             stream = replay_samples(path, include_audio=bool(settings.publish_url),
-                                    max_frame_bytes=settings.max_frame_bytes)
+                                    max_frame_bytes=settings.max_frame_bytes, replay_fps=settings.replay_fps,
+                                    max_video_side=settings.max_video_side, jpeg_quality=settings.jpeg_quality)
             audio_sequence = 0
             async with aclosing(stream):
                 async for sample in stream:
@@ -598,7 +616,8 @@ def main() -> None:
     source.add_argument("--replay", type=Path, help="Local video file or JSON manifest with rel_path entries")
     parser.add_argument("--clip", help="Select a clip by its rel_path in a replay manifest")
     parser.add_argument("--mode", choices=("snapshot", "mjpeg"), default="snapshot")
-    parser.add_argument("--fps", type=positive_float, default=2.0, help="Target rate for snapshot requests")
+    parser.add_argument("--fps", type=positive_float, help="Camera sampling rate (snapshot default: 2 fps)")
+    add_video_arguments(parser)
     parser.add_argument("--bind", default="127.0.0.1", help="Address for the local subscription server")
     parser.add_argument("--port", type=int, default=8090)
     parser.add_argument("--publish-url", help="Optional ws:// or wss:// endpoint that accepts published frames")
@@ -609,6 +628,14 @@ def main() -> None:
     parser.add_argument("--max-frame-bytes", type=int, default=4 * 1024 * 1024)
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
+    try:
+        video = video_options(args)
+        if args.max_video_side is not None or args.jpeg_quality is not None:
+            import PIL.Image
+    except ImportError:
+        parser.error("JPEG resizing and encoding require Pillow (pip install '.[replay]')")
+    except ValueError as error:
+        parser.error(str(error))
     replay_path = None
     if args.replay is not None:
         try:
@@ -621,6 +648,8 @@ def main() -> None:
             parser.error("--camera-url must be an HTTP(S) URL")
         if args.clip is not None:
             parser.error("--clip requires a JSON replay manifest")
+        if args.replay_fps is not None:
+            parser.error("--replay-fps requires --replay; use --fps for a camera")
     if args.publish_url:
         destination = urlsplit(args.publish_url)
         if destination.scheme not in ("ws", "wss") or not destination.hostname:
@@ -638,7 +667,8 @@ def main() -> None:
     settings = Settings(
         camera_url=args.camera_url,
         mode=args.mode,
-        fps=args.fps,
+        fps=args.fps if args.fps is not None else 2.0,
+        mjpeg_fps=args.fps if args.mode == "mjpeg" else None,
         camera_timeout=args.camera_timeout,
         max_frame_bytes=args.max_frame_bytes,
         send_timeout=args.send_timeout,
@@ -646,6 +676,7 @@ def main() -> None:
         events_log=args.events_log.expanduser() if args.events_log else None,
         audio_url=args.audio_url,
         replay_path=replay_path,
+        **video,
     )
     logging.basicConfig(
         level=logging.DEBUG if args.debug else logging.INFO,

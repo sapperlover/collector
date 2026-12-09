@@ -3,5 +3,10 @@ __pycache__/
 *.egg-info/
 build/
 dist/
-docs/
+docs/*
+!docs/paper/
+docs/paper/*
+!docs/paper/paper_titles.txt
 logs/
+SimpleStream/
+foresight/

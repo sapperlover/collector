@@ -57,7 +57,7 @@ python3 -m venv "$VENV"
 "$VENV/bin/esp32-collector" --camera-url "http://$ESP32_HOST/capture"
 ```
 
-使用固件的连续 MJPEG 流时，按相机提供的速率转发。采集器按每一部分的 `Content-Length` 收齐 JPEG 后立即发送，可以在下一帧的分隔符到达前发出当前帧。
+使用固件的连续 MJPEG 流时，默认按相机提供的速率转发，也可以用 `--fps` 在采集器采样。采集器按每一部分的 `Content-Length` 收齐 JPEG 后即可处理当前帧。
 
 ```bash
 "$VENV/bin/esp32-collector" \
@@ -96,6 +96,8 @@ VIDEO_FILE=/path/to/recording.mp4
 ```
 
 回放按媒体时间戳以原速发送 JPEG。配置 `--publish-url` 时，首次连上远端后开始回放，文件有音轨时自动上传 16 kHz 单声道 PCM。只在本机回放时，首个 `/frames` 订阅者连上后开始。到达文件末尾后服务继续接收回传，`/health` 的 `replay_state` 为 `finished`。如果解码失败，`replay_error` 显示原因。回放使用现有实时队列，连接中断和处理积压可能造成丢帧。
+
+相机用 `--fps`，文件用 `--replay-fps` 控制发送帧率。两种来源都可以用 `--max-video-side` 限制上传图片的最长边，用 `--jpeg-quality` 设置 JPEG 编码质量（1–100）。调整质量时可以用实际 JPEG 字节数或评测码率比较压缩效果。相机重编码需要 Pillow，可用上面的回放依赖安装。
 
 ## 数据集评测
 
@@ -163,6 +165,12 @@ esp32-eval run --dataset proassist --split test --subset holoassist \
 ```
 
 使用上一节的离线计分命令，输入替换为 `"$RUN_DIR/records.jsonl"`。原始视频的报告字段是 `proassist_source`，使用官方语义成本和时间窗，按原视频时间戳为发言做一对一匹配。比较高帧率实验时，可从相同 MP4 另跑一组 2 fps。复现发布的 2 fps 指标时，使用 Arrow 路径和 `proassist_official`。
+
+#### 五档帧率原型实验
+
+在仓库根目录执行 `bash benchmarks/run-proassist-fps.sh`。脚本读取 `docs/collector.local.sh`，也可用 `COLLECTOR_CONFIG` 指向本机配置。依次回放 0.5、1、2、4、8 fps，每档都使用同一小集、384 × 384 和 JPEG 质量 60，仅本地采样帧率变化。云端全程固定 8 fps 采样上限。
+
+五档原速回放合计约 55 分钟，另需模型启动和计分时间。默认保存到 `"$EVENTS_DIR/proassist-fps-sweep"`，也可把输出目录作为脚本的第一个参数。沿用同一目录重跑可以续跑。各档保留原始记录和快速计分报告，`summary.json` 汇总上传与处理帧率、丢帧、码率、回传延迟和词元指标。设置 `SCORE_PYTHON` 后会在回放全部结束后追加语义评分，可用 `STS_MODEL` 指定本地模型权重。可用 `bash benchmarks/run-proassist-fps.sh --score-only "$RUN_DIR"` 直接从已有记录重算。
 
 `report.json` 的 `transport` 汇总上传帧数、应用层字节、云端实际处理吞吐、队列丢帧和峰值队列深度。`telemetry` 记录上传相对播放计划的偏移、推理队列等待、推理耗时和回传延迟。媒体包字节包含应用协议帧头和媒体内容。实际链路流量和设备功耗需要在对应链路和设备上测量。`return_since_replay_start_ms` 使用本机时钟记录辅助实际回传的时刻，答案关联的素材帧时间用于内容和时点匹配。
 
@@ -240,7 +248,7 @@ PUBLISH_URL='ws://127.0.0.1:18139/ingest'
 
 ## 放到模型服务器
 
-三套适配器可以共用服务器上的同一个仓库目录，各自使用已有的模型、权重和 Python。可以把本仓库克隆到 `$REMOTE_DIR`，也可以从本机复制运行所需的文件。
+各适配器可以共用服务器上的同一个仓库目录，各自使用对应的模型、权重和 Python。可以把本仓库克隆到 `$REMOTE_DIR`，也可以从本机复制运行所需的文件。
 
 ```bash
 remote_dir_arg=$(printf '%q' "$REMOTE_DIR")
@@ -325,6 +333,62 @@ ssh -N -o ExitOnForwardFailure=yes -p "$SSH_PORT" \
 
 显存充足时，去掉 `--vision-check` 启用完整 ProAssist I5。默认从系统消息开始，实时任务可以用 `--prompt` 提供初始用户指令。完整模式回传 `not_talk_probability`，生成文字时发送 `message`。`--context-tokens` 默认 4096，接近预算时沿用官方进度摘要生成方法，用摘要续接上下文。摘要生成开销计入 `frame_inference`。
 
+## 接入最近帧问答模型
+
+`esp32-window` 实现 SimpleStream 的最近帧策略。它按源时间戳采样，默认 1 fps，每个会话保留最近 4 帧。收到文字提问时锁定已到达的窗口，同一问题只生成一次，回答关联请求 ID 和所用帧范围。后续问题使用各自到达时的窗口。适用于需要图片和文字问题的模型，可以换用实现 `answer(images, question)` 的推理后端。
+
+在模型服务器的 Python 环境中先安装与 CUDA 匹配的 PyTorch 和 torchvision，再安装最近帧问答依赖。下面的 `QWEN_MODEL` 可换为本地的 Qwen3-VL-4B-Instruct、Qwen3-VL-8B-Instruct、Qwen2.5-VL-7B-Instruct 或 Qwen3.5-4B 权重目录。
+
+```bash
+python -m pip install -e "${REMOTE_DIR}[window]"
+esp32-window --model "$QWEN_MODEL" --window-frames 4 --fps 1 --port 18144
+```
+
+使用现有 SSH 转发方式把本机 18144 转发到模型服务器的 18144。本机采集器将 `--publish-url` 指向 `ws://127.0.0.1:18144/ingest`，通过 `/event-view` 提问。服务端的窗口和采样率决定模型看到哪些上传帧。上传帧率、分辨率和 JPEG 质量在采集器侧设定。
+
+使用同一个已加载的模型比较多个参数组合时，可在评测命令中覆盖窗口设置。每组参数保存到独立的 JSONL。
+
+```bash
+"$VENV/bin/esp32-eval" run \
+  --dataset ovo-bench --manifest "$DATASET_DIR/ovo-bench/curated_manifest.json" \
+  --pipeline window --publish-url ws://127.0.0.1:18144/ingest \
+  --window-frames 4 --window-fps 1 --replay-fps 2 \
+  --max-video-side 384 --jpeg-quality 60 \
+  --output "$EVENTS_DIR/qwen-window-4f.jsonl"
+```
+
+`window` 评测可用 OVO-Bench 或 HoloAssist，在标注时点收到截止帧后提问。记录包含上传参数、模型窗口设置、帧范围、模型推理时间和提问到回答的延迟。复现论文分数时，使用官方题集、采样和评分脚本。[SimpleStream](https://github.com/EvolvingLMMs-Lab/SimpleStream)
+
+给 `esp32-eval run --pipeline window` 加 `--replay-mode checkpoint`，即可直接取每题截止时点之前最近的已采样帧，送完后立即提问。两级采样仍沿用源时间戳和原采样网格。检查点模式在报告中记录每题上传量和回答延迟，使用单独的 JSONL。
+
+用上一轮的固定子集在 2 fps 下扫五档尺寸时，可以沿用 Qwen 的 SSH 隧道（本机端口 28144）运行：
+
+```bash
+.venv/bin/python benchmarks/run-qwen-ovo-resolution.py --replay-mode checkpoint
+```
+
+`--replay-mode last-frame` 每题只发送截止时点之前最后一张源帧，按原视频时间戳定位。尺寸扫档脚本在这个模式下默认测试 256、192、128 和 96 像素。
+
+### EgoSchema 全片均匀采样
+
+`--dataset egoschema` 读取官方的 `questions.json` 和同目录的 `subset_answers.json`，视频放在 `videos/<q_uid>.mp4`。离线评分使用公开的 500 道五选一题。下面以 Qwen3-VL-8B-Instruct 对齐 ActiveEye 表 2 的 32 帧预算。论文的表 2 使用 LLaVA-OV-7B。 [EgoSchema 评测说明](https://github.com/egoschema/egoschema#benchmarking-on-egoschema) · [ActiveEye 表 2](https://ora.ox.ac.uk/objects/uuid%3A0f8b5d71-8e44-43bf-b552-fc3ba25c876c/files/scz30pw303#page=16)
+
+云端用本版本的采集协议启动上述 Qwen 服务，完整题干和选项可超过旧版的 1000 字符上限。建立 SSH 隧道后，本机 28144 转发到云端 18144。回放在全片按时间均匀抽 32 帧，中心裁剪为 384 × 384，发完后提问一次。用 `--limit 5` 验证链路，去掉该参数可评测全部 500 题。
+
+```bash
+RUN_DIR="$EVENTS_DIR/qwen-egoschema-uniform32-384-q60"
+"$VENV/bin/esp32-eval" run --dataset egoschema --manifest "$DATASET_DIR/egoschema/questions.json" \
+  --pipeline window --replay-mode uniform --window-frames 32 --window-fps 30 \
+  --crop-video-side 384 --jpeg-quality 60 --settle-seconds 120 \
+  --publish-url ws://127.0.0.1:28144/ingest --limit 5 --resume \
+  --output "$RUN_DIR/records.jsonl" &&
+"$VENV/bin/esp32-eval" score "$RUN_DIR/records.jsonl" --output "$RUN_DIR/report.json"
+```
+
+用 `--window-frames 16` 或 `8` 做帧数对比，用 `--crop-video-side 256` 或 `192` 做上传分辨率对比，每档使用独立输出目录。每组复用同一批题和 JPEG 质量。这里的 `--window-fps 30` 是服务端的采样上限，用来保留已经选好的帧。当前 Qwen3-VL-8B 权重的图像处理器设有 65,536 像素下限，低于 256 × 256 的方形输入会先被放大。报告记录五选一准确率、每题上传字节、模型推理时间和提问到回传的延迟。
+
+ActiveEye 表 3 使用 384 × 384、4 fps 的固定采样上传，并在视觉编码后对特征做空间下采样。三分钟视频按 4 fps 会产生约 720 帧。对齐这组实验需要支持按块编码、特征下采样和整段特征问答的后端。若同时比较论文功耗，还需采集端的功耗测量。 [ActiveEye 表 3](https://ora.ox.ac.uk/objects/uuid%3A0f8b5d71-8e44-43bf-b552-fc3ba25c876c/files/scz30pw303#page=17)
+
 ## 接入 OpenGlass
 
 云端运行 OpenGlass 适配器、Piper 和原版 MiniCPM-o Gateway。本机运行采集器，经 SSH 隧道上传 ESP32 音视频并接收字幕和语音。适配器将 16 kHz PCM 按秒分块，为每段匹配 JPEG，然后送入 Gateway 的 `/v1/realtime?mode=video`。
@@ -380,7 +444,7 @@ PYTHONPATH=src "$VENV/bin/python" -m esp32_collector \
 
 ## 发送遇到积压时
 
-采集循环复用 HTTP 会话。JPEG 原样通过 WebSocket 发送，每帧只封包一次。每个本地订阅者和远端连接有自己的单帧队列，队列满时用最新帧替换排队的旧帧。发送超时后关闭该连接，远端连接会重试。消费者可通过帧号跳变统计到达自己这一路的丢帧情况。
+采集循环复用 HTTP 会话。JPEG 默认原样通过 WebSocket 发送，每帧只封包一次。每个本地订阅者和远端连接有自己的单帧队列，队列满时用最新帧替换排队的旧帧。发送超时后关闭该连接，远端连接会重试。消费者可通过帧号跳变统计到达自己这一路的丢帧情况。
 
 本机测试使用模拟快照及 MJPEG 摄像头、模拟远端接收器和阻塞的发送端。
 

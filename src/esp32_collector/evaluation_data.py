@@ -16,8 +16,10 @@ import math
 from pathlib import Path
 from typing import Any, Collection
 
+from .replay import video_duration
 
-DATASETS = ("ovo-bench", "holoassist", "proassist")
+
+DATASETS = ("ovo-bench", "holoassist", "proassist", "egoschema")
 PROASSIST_SPLITS = ("train", "val", "test")
 PROASSIST_FPS = 2
 _EPSILON = 1e-6
@@ -58,8 +60,32 @@ def load_cases(
         yield from _load_ovo(manifest_path, records)
     elif dataset == "holoassist":
         yield from _load_holoassist(manifest_path, records)
+    elif dataset == "egoschema":
+        yield from _load_egoschema(manifest_path.parent, records)
     else:
         yield from _load_proassist(manifest_path, records, split, proassist_clip_ids)
+
+
+def _load_egoschema(root: Path, questions: list[dict]) -> Iterator[EvaluationCase]:
+    answers = _read_json(root / "subset_answers.json")
+    labeled = [question for question in questions if question["q_uid"] in answers]
+    if {question["q_uid"] for question in labeled} != answers.keys():
+        raise ValueError("EgoSchema questions.json is missing public subset question IDs")
+    for question in labeled:
+        uid = question["q_uid"]
+        media = root / "videos" / f"{uid}.mp4"
+        if not media.is_file():
+            raise ValueError(f"Missing EgoSchema video for {uid}: {media}")
+        options = [question[f"option {index}"] for index in range(5)]
+        labels = [_choice_label(index) for index in range(len(options))]
+        expected = answers[uid]
+        if type(expected) is not int or not 0 <= expected < len(options):
+            raise ValueError(f"Invalid EgoSchema answer for {uid}")
+        rendered = "\n".join(f"{label}. {option}" for label, option in zip(labels, options))
+        prompt = f"{question['question'].strip()}\n{rendered}\nAnswer with only the option letter (A, B, C, D, or E)."
+        stop_s = video_duration(media)
+        target = _target(uid, "video-qa", "choice", labels[expected], 0.0, stop_s, options=options)
+        yield EvaluationCase("egoschema", f"egoschema:{uid}", uid, media, prompt, (target,), stop_s=stop_s)
 
 
 def _load_ovo(manifest_path: Path, records: list[Any]) -> Iterator[EvaluationCase]:

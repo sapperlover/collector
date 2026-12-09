@@ -9,21 +9,25 @@ import json
 import math
 from pathlib import Path
 from time import monotonic_ns
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from uuid import uuid4
 
 import aiohttp
 
-from .evaluation_data import EvaluationCase, PROASSIST_FPS, load_cases
+from .evaluation_data import DATASETS, EvaluationCase, PROASSIST_FPS, load_cases
 from .evaluation_view import EvaluationView
 from .events import MAX_EVENT_BYTES, ReturnEvents
 from .protocol import AudioFrame, TextInput, decode_packet, encode_audio, encode_frame, encode_stream_end
 from .proassist_source import SOURCE_SIDE, SOURCE_TIMELINE, source_videos, use_source_videos
-from .replay import NS, replay_samples
+from .replay import NS, add_video_arguments, checkpoint_samples, replay_samples, uniform_samples, video_options
+from .window_adapter import PIPELINE_ID as WINDOW_PIPELINE_ID, WINDOW_MODE
 
 
-DATASETS = ("ovo-bench", "holoassist", "proassist")
-PIPELINES = ("dispider", "proassist", "openglass")
+PIPELINES = ("dispider", "proassist", "openglass", WINDOW_PIPELINE_ID)
+CHECKPOINT_MODE = "checkpoint"
+LAST_FRAME_MODE = "last-frame"
+UNIFORM_MODE = "uniform"
+REPLAY_MODES = ("realtime", CHECKPOINT_MODE, LAST_FRAME_MODE, UNIFORM_MODE)
 
 
 def case_metadata(case: EvaluationCase) -> dict:
@@ -65,7 +69,7 @@ async def connect_adapter(client, publish_url):
 async def run_case(
     client: aiohttp.ClientSession, case: EvaluationCase, publish_url: str, pipeline: str, *,
     settle_s: float, audio_dir: Path | None = None, viewer: EvaluationView | None = None,
-    replay_options: dict | None = None,
+    replay_options: dict | None = None, checkpoint_window: tuple[int, float] | None = None,
 ) -> dict:
     stream_id = uuid4().hex
     media_origin = round(case.start_s * NS)
@@ -80,6 +84,9 @@ async def run_case(
     error = None
     status = "completed"
     sent_end = False
+    replay_settings = dict(replay_options or {})
+    if checkpoint_window is not None:
+        replay_settings.setdefault("replay_mode", CHECKPOINT_MODE)
 
     def frame_time(values, stream, frame):
         return values[frame - 1] if stream == stream_id and 0 < frame <= len(values) else None
@@ -124,18 +131,40 @@ async def run_case(
                 async with connect_adapter(client, publish_url) as socket:
                     receiver = asyncio.create_task(receive(socket))
                     try:
-                        if case.prompt:
+                        window = pipeline == WINDOW_PIPELINE_ID
+                        if case.prompt and not window:
                             await send_prompt(socket, case.start_s, case.prompt)
-                        options = dict(replay_options or {})
-                        if case.media_timeline == SOURCE_TIMELINE:
-                            options["crop_video_side"] = options.pop("max_video_side", SOURCE_SIDE)
-                        if case.prompts:
-                            options["timed_prompts"] = case.prompts
+                        options = replay_settings.copy()
+                        options.pop("replay_mode", None)
                         playback_started_ns = monotonic_ns()
-                        samples = replay_samples(case.media, include_audio=pipeline == "openglass",
-                                                 max_frame_bytes=4 * 1024 * 1024,
-                                                 start_s=case.start_s, stop_s=case.stop_s,
-                                                 **options)
+                        if checkpoint_window is not None:
+                            window_frames, window_fps = checkpoint_window
+                            if replay_settings["replay_mode"] == UNIFORM_MODE:
+                                samples = uniform_samples(
+                                    case.media, max_frame_bytes=4 * 1024 * 1024,
+                                    start_s=case.start_s, stop_s=case.stop_s, **options,
+                                )
+                            else:
+                                if replay_settings["replay_mode"] == LAST_FRAME_MODE:
+                                    window_fps = None
+                                samples = checkpoint_samples(
+                                    case.media, max_frame_bytes=4 * 1024 * 1024, start_s=case.start_s,
+                                    stop_s=case.stop_s, window_frames=window_frames, window_fps=window_fps, **options,
+                                )
+                        else:
+                            if case.media_timeline == SOURCE_TIMELINE:
+                                options["crop_video_side"] = options.pop("max_video_side", SOURCE_SIDE)
+                            prompts = case.prompts
+                            if window and case.prompt and case.stop_s is not None:
+                                prompts = (*prompts, (case.stop_s, case.prompt))
+                            if prompts:
+                                options["timed_prompts"] = prompts
+                                if window:
+                                    options["prompts_after_frames"] = True
+                            samples = replay_samples(
+                                case.media, include_audio=pipeline == "openglass", max_frame_bytes=4 * 1024 * 1024,
+                                start_s=case.start_s, stop_s=case.stop_s, **options,
+                            )
                         async with aclosing(samples):
                             async for sample in samples:
                                 if sample.kind == "text":
@@ -156,7 +185,11 @@ async def run_case(
                         playback_finished_ns = monotonic_ns()
                         if not frame_times:
                             raise ValueError("Replay produced no video frames")
-                        if pipeline in ("dispider", "proassist"):
+                        if checkpoint_window is not None:
+                            await send_prompt(socket, case.stop_s, case.prompt)
+                        elif window and case.prompt and case.stop_s is None:
+                            await send_prompt(socket, frame_times[-1] / NS, case.prompt)
+                        if pipeline in ("dispider", "proassist", WINDOW_PIPELINE_ID):
                             await socket.send_str(encode_stream_end(stream_id))
                             sent_end = True
                         with suppress(asyncio.TimeoutError):
@@ -184,6 +217,17 @@ async def run_case(
                            if item["type"] == "status" and item["payload"]["state"] == "stream_finished"
                            and item["payload"].get("scope") == "stream"), {})
     ready = adapter_ready(returned)
+    if status == "completed" and checkpoint_window is not None:
+        settings = ready.get("settings") or {}
+        if (settings.get("window_frames"), settings.get("fps")) != checkpoint_window:
+            status, error = "failed", "Adapter window settings changed after the checkpoint frames were selected"
+        elif adapter_counts.get("frames_sampled") != len(frame_times):
+            status, error = "failed", "Adapter did not sample all checkpoint frames"
+        elif replay_settings["replay_mode"] == UNIFORM_MODE:
+            used = [event["payload"]["frame_count"] for event in returned
+                    if event["type"] == "status" and event["payload"]["state"] == "window_processed"]
+            if used != [replay_settings["uniform_frames"]]:
+                status, error = "failed", "Uniform replay requires one answer window containing all selected frames"
     if viewer is not None:
         viewer.state = status
     audio_path = None
@@ -196,7 +240,7 @@ async def run_case(
     return {
         **case_metadata(case), "pipeline": pipeline, "stream_id": stream_id, "commands": commands,
         "status": status, "error": error, "frame_times_ns": frame_times, "events": returned,
-        "replay_options": replay_options or {}, "playback_started_mono_ns": playback_started_ns,
+        "replay_options": replay_settings, "playback_started_mono_ns": playback_started_ns,
         "adapter_mode": ready.get("mode"), "adapter_settings": ready.get("settings"),
         "frame_upload_offsets_ns": [value - playback_started_ns for value in upload_times],
         "audio_file": audio_path, "stats": {
@@ -207,6 +251,7 @@ async def run_case(
             "adapter_frames_dropped": adapter_counts.get("frames_dropped"),
             "adapter_max_queue_depth": adapter_counts.get("max_queue_depth"),
             "adapter_frames_processed": adapter_counts.get("frames_processed"),
+            **({"adapter_frames_sampled": adapter_counts.get("frames_sampled")} if pipeline == WINDOW_PIPELINE_ID else {}),
             "adapter_windows": adapter_counts.get("windows"),
             "adapter_stream_ms": adapter_counts.get("adapter_stream_ms"),
             "events_dropped": events.ingest_dropped + events.subscriber_dropped, "invalid_events": events.invalid,
@@ -299,16 +344,20 @@ def resumable_attempts(output, cases, pipeline, replay_options=None):
     return attempts, completed_modes, completed_settings
 
 
-async def check_adapter(client, publish_url, completed_modes, completed_settings, *, require_full, minimum_fps=None):
+async def check_adapter(client, publish_url, completed_modes, completed_settings, *, require_full, minimum_fps=None,
+                        required_mode=None):
     url = urlsplit(publish_url)
     health_url = url._replace(scheme="https" if url.scheme == "wss" else "http",
-                              path=url.path.rsplit("/", 1)[0] + "/health", query="", fragment="").geturl()
+                              path=url.path.rsplit("/", 1)[0] + "/health",
+                              query=url.query if required_mode == WINDOW_MODE else "", fragment="").geturl()
     try:
         async with client.get(health_url, timeout=aiohttp.ClientTimeout(total=10), raise_for_status=True) as response:
             health = await response.json()
     except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
         raise ValueError(f"Could not check the adapter ({exc})") from exc
     current_mode = health.get("mode")
+    if required_mode is not None and current_mode != required_mode:
+        raise ValueError(f"This pipeline needs an adapter with mode={required_mode}")
     if require_full and current_mode != "full":
         raise ValueError("A named ProAssist split needs the full ProAssist model (mode=full)")
     if require_full and not health.get("settings"):
@@ -319,6 +368,7 @@ async def check_adapter(client, publish_url, completed_modes, completed_settings
         raise ValueError("The adapter mode differs from the saved run. Use a new --output for this mode")
     if completed_settings and completed_settings != {json.dumps(health.get("settings"), sort_keys=True)}:
         raise ValueError("The adapter settings differ from the saved run. Use a new --output")
+    return health
 
 
 async def run(args):
@@ -327,8 +377,46 @@ async def run(args):
         raise ValueError("No evaluation cases matched")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     timeout = aiohttp.ClientTimeout(total=None, connect=10)
-    replay_options = {name: getattr(args, name) for name in ("replay_fps", "max_video_side", "jpeg_quality")
-                      if getattr(args, name, None) is not None}
+    replay_options = video_options(args)
+    window = args.pipeline == WINDOW_PIPELINE_ID
+    replay_mode = getattr(args, "replay_mode", "realtime")
+    checkpoint = replay_mode != "realtime"
+    last_frame = replay_mode == LAST_FRAME_MODE
+    uniform = replay_mode == UNIFORM_MODE
+    crop_side = getattr(args, "crop_video_side", None)
+    if crop_side is not None:
+        if not uniform or crop_side < 1 or "max_video_side" in replay_options:
+            raise ValueError("--crop-video-side requires uniform replay, a positive side, and no --max-video-side")
+        replay_options["crop_video_side"] = crop_side
+    if checkpoint:
+        if not window:
+            raise ValueError(f"--replay-mode {replay_mode} requires --pipeline window")
+        if any(case.stop_s is None or not case.prompt or case.prompts for case in cases):
+            raise ValueError("Unpaced replay requires one question and a cutoff time per case")
+        replay_options["replay_mode"] = replay_mode
+    if last_frame:
+        if "replay_fps" in replay_options or getattr(args, "window_fps", None) is not None:
+            raise ValueError("--replay-mode last-frame uses native frame timestamps without FPS options")
+        if getattr(args, "window_frames", None) not in (None, 1):
+            raise ValueError("--replay-mode last-frame uses a one-frame window")
+    if uniform:
+        if "replay_fps" in replay_options:
+            raise ValueError("--replay-mode uniform takes a fixed --window-frames count instead of --replay-fps")
+        replay_options["uniform_frames"] = getattr(args, "window_frames", None) or 32
+    publish_url = args.publish_url
+    if window:
+        url = urlsplit(publish_url)
+        query = dict(parse_qsl(url.query, keep_blank_values=True))
+        if last_frame:
+            query["window_frames"] = 1
+            query.pop("fps", None)
+        elif getattr(args, "window_frames", None) is not None:
+            query["window_frames"] = args.window_frames
+        if uniform:
+            query["window_frames"] = replay_options["uniform_frames"]
+        if getattr(args, "window_fps", None) is not None:
+            query["fps"] = args.window_fps
+        publish_url = url._replace(query=urlencode(query)).geturl()
     async with AsyncExitStack() as stack:
         output = stack.enter_context(args.output.open("a+b"))
         try:
@@ -348,10 +436,22 @@ async def run(args):
             return
         client = await stack.enter_async_context(aiohttp.ClientSession(timeout=timeout))
         require_full = args.pipeline == "proassist" and cases[0].dataset == "proassist" and cases[0].split is not None
-        if completed_modes or require_full:
+        checkpoint_window = None
+        if completed_modes or require_full or window:
             minimum_fps = args.replay_fps if require_full and cases[0].media_timeline == SOURCE_TIMELINE else None
-            await check_adapter(client, args.publish_url, completed_modes, completed_settings,
-                                require_full=require_full, minimum_fps=minimum_fps)
+            health = await check_adapter(client, publish_url, completed_modes, completed_settings,
+                                         require_full=require_full, minimum_fps=minimum_fps,
+                                         required_mode=WINDOW_MODE if window else None)
+            if checkpoint:
+                settings = health.get("settings") or {}
+                frames, fps = settings.get("window_frames"), settings.get("fps")
+                if type(frames) is not int or frames < 1 or type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0:
+                    raise ValueError("The adapter did not report valid window settings")
+                if uniform and frames != replay_options["uniform_frames"]:
+                    raise ValueError("The adapter did not accept the requested uniform frame count")
+                checkpoint_window = (frames, fps)
+                query.update(window_frames=frames, fps=fps)
+                publish_url = url._replace(query=urlencode(query)).geturl()
         # A killed writer can leave one partial JSON line. Keep all complete attempts.
         end = output.tell()
         output.truncate(end)
@@ -365,9 +465,9 @@ async def run(args):
             view_url = await stack.enter_async_context(viewer.running(args.view_port))
             print(f"Live evaluation view: {view_url}", flush=True)
         for case in pending:
-            result = await run_case(client, case, args.publish_url, args.pipeline,
+            result = await run_case(client, case, publish_url, args.pipeline,
                                     settle_s=args.settle_seconds, audio_dir=args.audio_dir, viewer=viewer,
-                                    replay_options=replay_options)
+                                    replay_options=replay_options, checkpoint_window=checkpoint_window)
             if case.id in attempts:
                 result["retry_of"] = attempts[case.id][1]
             output.write((json.dumps(result, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -397,9 +497,12 @@ def main() -> None:
     runner.add_argument("--pipeline", required=True, choices=PIPELINES)
     runner.add_argument("--output", required=True, type=Path)
     runner.add_argument("--resume", action="store_true", help="Continue in the same JSONL, skipping completed cases")
-    runner.add_argument("--replay-fps", type=float, help="Sample at most one video frame per interval before upload")
-    runner.add_argument("--max-video-side", type=int, help="Resize uploaded video frames to this maximum side length")
-    runner.add_argument("--jpeg-quality", type=int, help="Encode upload JPEGs at this Pillow quality (1–100)")
+    runner.add_argument("--replay-mode", choices=REPLAY_MODES, default="realtime",
+                        help="Play at source speed, send a recent window or last frame, or sample the full interval")
+    add_video_arguments(runner)
+    runner.add_argument("--window-frames", type=int, help="Override the frame count per question for --pipeline window")
+    runner.add_argument("--window-fps", type=float, help="Override the model-side sampling rate for --pipeline window")
+    runner.add_argument("--crop-video-side", type=int, help="Center-crop uniform replay frames to this square side")
     runner.add_argument("--audio-dir", type=Path, help="Save returned 24 kHz mono float32 PCM here")
     runner.add_argument("--settle-seconds", type=float, default=5.0, help="Time to wait for final replies")
     runner.add_argument("--view-port", type=int, help="Serve a read-only live view on localhost (0 picks a port)")
@@ -462,17 +565,22 @@ def main() -> None:
                 raise ValueError("--settle-seconds must be finite and nonnegative")
             if args.view_port is not None and not 0 <= args.view_port <= 65535:
                 raise ValueError("--view-port must be between 0 and 65535")
-            if args.replay_fps is not None and (not math.isfinite(args.replay_fps) or args.replay_fps <= 0):
-                raise ValueError("--replay-fps must be finite and positive")
+            if args.pipeline == WINDOW_PIPELINE_ID and args.dataset == "proassist":
+                raise ValueError("The ProAssist benchmark requires proactive replies")
+            if args.dataset == "egoschema" and args.pipeline != WINDOW_PIPELINE_ID:
+                raise ValueError("EgoSchema evaluation requires --pipeline window")
+            if args.window_frames is not None or args.window_fps is not None:
+                if args.pipeline != WINDOW_PIPELINE_ID:
+                    raise ValueError("--window-frames and --window-fps require --pipeline window")
+                if args.window_frames is not None and args.window_frames < 1:
+                    raise ValueError("--window-frames must be positive")
+                if args.window_fps is not None and (not math.isfinite(args.window_fps) or args.window_fps <= 0):
+                    raise ValueError("--window-fps must be finite and positive")
             if args.proassist_source_manifest is not None and args.replay_fps is None:
                 args.replay_fps = float(PROASSIST_FPS)
             if (args.dataset == "proassist" and args.proassist_source_manifest is None
                     and args.replay_fps is not None and args.replay_fps > PROASSIST_FPS):
                 raise ValueError("ProAssist Arrow only contains 2 fps. Use --proassist-source-manifest for higher fps")
-            if args.max_video_side is not None and args.max_video_side < 1:
-                raise ValueError("--max-video-side must be positive")
-            if args.jpeg_quality is not None and not 1 <= args.jpeg_quality <= 100:
-                raise ValueError("--jpeg-quality must be between 1 and 100")
             args.output = args.output.expanduser()
             if args.audio_dir is not None:
                 args.audio_dir = args.audio_dir.expanduser()

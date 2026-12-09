@@ -9,6 +9,7 @@ HEADER_LENGTH = struct.Struct("!I")
 VERSION = 1
 MAX_HEADER_BYTES = 16 * 1024
 MAX_INPUT_BYTES = 8192
+MAX_INPUT_CHARS = 4096
 AUDIO_RATE = 16000
 OUTPUT_AUDIO_RATE = 24000
 AUDIO_QUEUE_SIZE = 50
@@ -133,6 +134,6 @@ class TextInput:
         if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 128:
             raise ValueError("Invalid request_id")
         text = payload.get("text") if isinstance(payload, dict) else None
-        if not isinstance(text, str) or not 0 < len(text.strip()) <= 1000:
-            raise ValueError("Expected 1–1000 characters in payload.text")
+        if not isinstance(text, str) or not 0 < len(text.strip()) <= MAX_INPUT_CHARS:
+            raise ValueError(f"Expected 1–{MAX_INPUT_CHARS} characters in payload.text")
         return cls(stream_identity(event), request_id, text.strip())

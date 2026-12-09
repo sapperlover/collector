@@ -1,0 +1,11 @@
+*A Simple Baseline for Streaming Video Understanding - 强 VLM is enough
+Don’t Pause! Every prediction matters in a streaming video - 大部分数据盲答/单帧足够
+Foresight: planning future perception in streaming VLMs without retraining - 无训练的主动框架
+*Artic - 面向ai理解视频的拥塞控制和码率
+FPS-Bench: A Benchmark for High Frame-Rate Video Understanding - 存在高帧率才能完成的任务（是否现实/必要？）
+Proactive Assistant Dialogue Generation from Streaming Egocentric Videos（proassist）
+Dispider
+*ActiveSight - 硬件优化，音频哨兵，实际部署
+Vinci2+vinci - 长期助手，部署
+*ActiveEye - 部署，边判断
+*EventHOI - 面向HOI，测了实际板的分解能耗，很多思路相似（如调帧率，探测所需最小信息）

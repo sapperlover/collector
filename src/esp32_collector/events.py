@@ -170,14 +170,18 @@ class ReturnEvents:
                         event["transport_roundtrip_estimate_ms"] = residual
                         local_metrics["transport_roundtrip_estimate"] = residual
             request_id = payload.get("request_id")
-            if event["pipeline_id"] == "openglass" and isinstance(request_id, str):
-                submitted_ns = self.requests.get((event["stream_id"], request_id))
+            milestone = None
+            if event["pipeline_id"] == "window" and event["type"] == "message":
+                milestone = "submit_to_answer"
+            elif event["pipeline_id"] == "openglass" and event["type"] == "status" and isinstance(state, str):
                 milestone = {
                     "input_applied": "submit_to_audio_sent",
                     "first_text": "submit_to_first_text",
                     "answer_complete": "submit_to_answer",
-                }.get(state) if isinstance(state, str) and event["type"] == "status" else None
-                if milestone and submitted_ns is not None and received_ns >= submitted_ns:
+                }.get(state)
+            if milestone and isinstance(request_id, str):
+                submitted_ns = self.requests.get((event["stream_id"], request_id))
+                if submitted_ns is not None and received_ns >= submitted_ns:
                     value = (received_ns - submitted_ns) / 1e6
                     event["submit_to_return_ms"] = value
                     local_metrics[milestone] = value
