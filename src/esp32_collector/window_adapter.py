@@ -243,11 +243,23 @@ def main():
     parser.add_argument("--max-new-tokens", type=int, default=128)
     parser.add_argument("--check-seconds", type=positive_float, default=1.0,
                         help="Fallback interval between proactive checks")
+    parser.add_argument("--min-check-seconds", type=positive_float, default=0.5,
+                        help="Hard minimum between proactive checks, except after new user input")
     parser.add_argument("--max-check-seconds", type=positive_float, default=4.0,
                         help="Longest interval the planner may wait before its next check")
     parser.add_argument("--history-turns", type=int, default=12, help="Recent dialogue turns retained in proactive mode")
     parser.add_argument("--min-assist-gap", type=float, default=2.0,
                         help="Minimum source-time gap between unsolicited replies")
+    parser.add_argument("--decision-mode", choices=("probe", "json"), default=None,
+                        help="Proactive decision path; defaults to probe for KV context and json for windows")
+    parser.add_argument("--speak-threshold", type=float, default=0.5,
+                        help="Probe probability required to generate a proactive reply")
+    parser.add_argument("--rearm-threshold", type=float, default=0.3,
+                        help="Probe probability at or below which unsolicited assistance re-arms")
+    parser.add_argument("--clip-frames", type=int, default=None,
+                        help="Frames per proactive KV clip; defaults to 2 for proactive KV and 1 otherwise")
+    parser.add_argument("--window-input", choices=("image", "video"), default="image",
+                        help="Input format for the recent-window Qwen model")
     parser.add_argument("--proactive-context", choices=("kv", "window"), default="kv",
                         help="Use incremental Qwen3-VL KV prefill or recent-frame prompting in proactive mode")
     parser.add_argument("--kv-cache-tokens", type=int, default=4096,
@@ -260,40 +272,64 @@ def main():
         parser.error("--window-frames and --max-new-tokens must be positive")
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
-    if args.mode == "proactive" and (
-        not 0.5 <= args.check_seconds <= args.max_check_seconds or args.history_turns < 1
-        or not math.isfinite(args.min_assist_gap) or args.min_assist_gap < 0
-    ):
-        parser.error("Proactive checks require 0.5 <= --check-seconds <= --max-check-seconds, "
-                     "positive --history-turns and nonnegative --min-assist-gap")
-    if args.mode == "proactive" and args.proactive_context == "kv" and args.kv_cache_tokens < 1:
-        parser.error("--kv-cache-tokens must be positive")
+    if args.mode == "proactive":
+        if not 0.0 <= args.rearm_threshold <= args.speak_threshold <= 1.0:
+            parser.error("Thresholds must satisfy 0 <= --rearm-threshold <= --speak-threshold <= 1")
+        clip_frames = args.clip_frames
+        if clip_frames is None:
+            clip_frames = 2 if args.proactive_context == "kv" else 1
+        if clip_frames < 1:
+            parser.error("--clip-frames must be a positive frame count")
+        decision_mode = args.decision_mode
+        if decision_mode == "probe" and args.proactive_context == "window":
+            parser.error("--decision-mode probe requires --proactive-context kv")
+        if decision_mode is None:
+            decision_mode = "probe" if args.proactive_context == "kv" else "json"
+        if (
+            not 0.5 <= args.check_seconds <= args.max_check_seconds
+            or not 0.5 <= args.min_check_seconds <= args.max_check_seconds or args.history_turns < 1
+            or not math.isfinite(args.min_assist_gap) or args.min_assist_gap < 0
+        ):
+            parser.error("Proactive check intervals must be at least 0.5 s, and the maximum must cover "
+                         "the minimum and fallback. Use positive --history-turns and nonnegative --min-assist-gap")
+        if args.proactive_context == "kv" and args.kv_cache_tokens < 1:
+            parser.error("--kv-cache-tokens must be positive")
+    else:
+        clip_frames, decision_mode = 1, "json"
     model_path = args.model.expanduser().resolve()
     answer = kv_cache = None
     try:
         if args.mode == "proactive" and args.proactive_context == "kv":
             from .qwen_kv import load_kv_model
-            from .qwen_proactive import PLANNER_PROMPT
+            from .qwen_proactive import PLANNER_PROMPT, PROACTIVE_SYSTEM_PROMPT
 
+            system_prompt = PROACTIVE_SYSTEM_PROMPT if decision_mode == "probe" else PLANNER_PROMPT
             kv_cache = load_kv_model(
-                model_path, device=args.device, system_prompt=PLANNER_PROMPT,
+                model_path, device=args.device, system_prompt=system_prompt,
                 token_budget=args.kv_cache_tokens, max_new_tokens=args.max_new_tokens,
             )
         else:
             from .qwen_window import load_model
 
-            answer = load_model(model_path, device=args.device, max_new_tokens=args.max_new_tokens)
+            answer = load_model(model_path, device=args.device, max_new_tokens=args.max_new_tokens,
+                                input_format=args.window_input)
     except (ImportError, OSError, ValueError, RuntimeError) as error:
         parser.exit(1, f"Could not load {model_path}: {error}\n")
     settings = {"model": str(model_path), "device": args.device, "max_new_tokens": args.max_new_tokens}
+    if kv_cache is None and args.window_input != "image":
+        settings["window_input"] = args.window_input
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.mode == "proactive":
         from .qwen_proactive import create_app as create_proactive_app
 
+        settings.update(decision_mode=decision_mode, speak_threshold=args.speak_threshold,
+                        rearm_threshold=args.rearm_threshold, clip_frames=clip_frames)
         app = create_proactive_app(
             answer, window_frames=args.window_frames, fps=args.fps or 2.0, check_seconds=args.check_seconds,
-            max_check_seconds=args.max_check_seconds, history_turns=args.history_turns,
-            min_assist_gap=args.min_assist_gap, kv_cache=kv_cache, settings=settings,
+            min_check_seconds=args.min_check_seconds, max_check_seconds=args.max_check_seconds,
+            history_turns=args.history_turns, min_assist_gap=args.min_assist_gap, kv_cache=kv_cache,
+            decision_mode=decision_mode, speak_threshold=args.speak_threshold,
+            rearm_threshold=args.rearm_threshold, clip_frames=clip_frames, settings=settings,
         )
     else:
         app = create_app(answer, window_frames=args.window_frames, fps=args.fps or 1.0, settings=settings)

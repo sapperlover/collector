@@ -38,8 +38,10 @@ def load_checkpoint(model_path: Path, *, device: str, model_types=MODEL_TYPES):
 
 
 def load_model(
-    model_path: Path, *, device: str, max_new_tokens: int,
+    model_path: Path, *, device: str, max_new_tokens: int, input_format: str = "image",
 ) -> Callable[[Sequence["Image"], str], str]:
+    if input_format not in ("image", "video"):
+        raise ValueError("input_format must be 'image' or 'video'")
     import torch
 
     model, processor, target = load_checkpoint(model_path, device=device)
@@ -55,12 +57,20 @@ def load_model(
 
     def answer(frames: Sequence["Image"], question: str) -> str:
         images = list(frames)
-        content = [{"type": "image", "image": image} for image in images]
-        content.append({"type": "text", "text": question})
+        if input_format == "video" and len(images) >= 2:
+            content = [{"type": "video"}, {"type": "text", "text": question}]
+        else:
+            content = [{"type": "image", "image": image} for image in images]
+            content.append({"type": "text", "text": question})
         prompt = processor.apply_chat_template(
             [{"role": "user", "content": content}], tokenize=False, add_generation_prompt=True, **template,
         )
-        inputs = processor(text=[prompt], images=images, return_tensors="pt").to(target)
+        if input_format == "video" and len(images) >= 2:
+            inputs = processor(
+                text=[prompt], videos=[images], do_sample_frames=False, return_tensors="pt",
+            ).to(target)
+        else:
+            inputs = processor(text=[prompt], images=images, return_tensors="pt").to(target)
         with torch.inference_mode():
             outputs = model.generate(**inputs, generation_config=generation)
         return processor.batch_decode(outputs[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0].strip()

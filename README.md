@@ -402,6 +402,10 @@ esp32-window --mode proactive --model "$QWEN_MODEL" --port 18144 \
   --fps 2 --window-frames 4 --check-seconds 1 --max-check-seconds 4 --kv-cache-tokens 4096
 ```
 
+增加 `--min-check-seconds 2` 可在维持 2 fps 视觉输入时，把模型发起的检查限制为至少间隔 2 秒。新用户消息仍会触发下一次有画面的检查。`--check-seconds` 用于模型没有给出有效间隔时的兜底。改变检查间隔后，用单独的输出目录比较延迟、丢帧和 ProAssist 得分。
+
+主动 KV 默认使用两阶段检查：`--decision-mode probe` 先用一次短 logit 探针判断是否发言，只有达到 `--speak-threshold`（默认 0.5）才生成回复；主动发言后需等探针降到 `--rearm-threshold`（默认 0.3）才重新启用。`--clip-frames 2` 把相邻两帧作为视频片段写入 KV，避免检查边界丢帧。可用 `--decision-mode json` 回到完整计划输出。窗口模型另有 `--window-input image|video` 选择输入格式。
+
 本机运行公开 test 中的 HoloAssist 小测集，使用 ProAssist 原有的 2 fps Arrow 和用户对话时间。示例用本机端口 28144 转发云端 18144。
 
 ```bash
