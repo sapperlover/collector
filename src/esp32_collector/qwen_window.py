@@ -70,7 +70,7 @@ def load_model(
                 text=[prompt], videos=[images], do_sample_frames=False, return_tensors="pt",
             ).to(target)
         else:
-            inputs = processor(text=[prompt], images=images, return_tensors="pt").to(target)
+            inputs = processor(text=[prompt], images=images or None, return_tensors="pt").to(target)
         with torch.inference_mode():
             outputs = model.generate(**inputs, generation_config=generation)
         return processor.batch_decode(outputs[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0].strip()

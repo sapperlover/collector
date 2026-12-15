@@ -40,6 +40,7 @@ class EvaluationCase:
     subset: str | None = None
     split: str | None = None
     media_timeline: str | None = None
+    knowledge: str = ""
 
 
 def load_cases(
@@ -113,6 +114,21 @@ def _load_ovo(manifest_path: Path, records: list[Any]) -> Iterator[EvaluationCas
                     yield case
 
 
+def group_ovo_by_video(cases: list[EvaluationCase]) -> Iterator[EvaluationCase]:
+    videos: dict[str, list[EvaluationCase]] = {}
+    for case in cases:
+        videos.setdefault(case.clip_id, []).append(case)
+    for clip_id, checkpoints in videos.items():
+        checkpoints.sort(key=lambda case: case.stop_s)
+        yield EvaluationCase(
+            dataset="ovo-bench", id=f"ovo-bench:video:{clip_id}", clip_id=clip_id,
+            media=checkpoints[0].media, prompt="", stop_s=checkpoints[-1].stop_s,
+            prompts=tuple((case.stop_s, case.prompt) for case in checkpoints),
+            targets=tuple(dict(target, request_id=str(index), case_id=case.id)
+                          for index, case in enumerate(checkpoints, 1) for target in case.targets),
+        )
+
+
 def _ovo_choice(
     media: Path, clip_id: str, media_end: float | None, task: str,
     question_id: str, question: dict[str, Any],
@@ -131,11 +147,12 @@ def _ovo_choice(
 
     options = [str(option) for option in options]
     labels = [_choice_label(index) for index in range(len(options))]
-    rendered_options = "\n".join(f"{label}. {option}" for label, option in zip(labels, options))
+    rendered_options = "; ".join(f"{label}. {option}" for label, option in zip(labels, options)) + ";"
     question_text = str(question.get("question", "")).strip()
     prompt = (
-        f"{question_text}\n{rendered_options}\n"
-        f"Answer with one option label ({', '.join(labels)})."
+        f"{question_text}\n"
+        f"Options: {rendered_options}\n"
+        "Only give the best option's letter directly."
     )
     case_id = f"ovo-bench:{task}:{question_id}"
     target = _target(
@@ -180,8 +197,8 @@ def _ovo_checkpoints(
                 continue
             activity = str(question.get("activity", "")).strip()
             prompt = (
-                f"How many times does this action occur?\n{activity}\n"
-                "Answer with a single integer."
+                f"How many times did they {activity}?\n"
+                "Only give a number as answer."
             )
             target = _target(
                 checkpoint_id, task, "count", expected, 0.0, stop_s,
@@ -193,8 +210,8 @@ def _ovo_checkpoints(
             if expected is None or not step:
                 continue
             prompt = (
-                f"Is the person performing this step at the end of the video?\n{step}\n"
-                "Answer YES or NO."
+                f"Is this person performing the tutorial step: {step}\n"
+                "Answer Yes or No only."
             )
             target = _target(
                 checkpoint_id, task, "binary", expected, 0.0, stop_s,
@@ -208,8 +225,9 @@ def _ovo_checkpoints(
             ask_time = _number(question.get("ask_time"))
             clue_time = _number(question.get("clue_time"))
             prompt = (
-                f"Can you answer this question from the video so far?\n{question_text}\n"
-                "Answer YES or NO."
+                f"{question_text}\n"
+                "Is there enough information in the provided video to answer the question? "
+                "Answer Yes or No only."
             )
             target = _target(
                 checkpoint_id, task, "binary", expected, 0.0, stop_s,
@@ -329,6 +347,8 @@ def _load_proassist(
         if not isinstance(conversations, list):
             continue
         frame_count = _arrow_frame_count(media) if split is not None else None
+        inferred_knowledge = str(dialog.get("inferred_knowledge") or "").strip()
+        knowledge = f"Task knowledge: {inferred_knowledge}" if inferred_knowledge else ""
 
         for conversation_index, conversation in enumerate(conversations):
             if not isinstance(conversation, dict):
@@ -343,7 +363,7 @@ def _load_proassist(
             else:
                 case = _proassist_aligned_case(media, video_uid, conversation_index, turns, media_start, frame_count)
             if case is not None:
-                yield replace(case, subset=subset, split=split)
+                yield replace(case, subset=subset, split=split, knowledge=knowledge)
 
 
 def _proassist_split(record: dict, split_map: dict, video_uid: str) -> str | None:

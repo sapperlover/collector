@@ -13,6 +13,7 @@ dependencies = ["aiohttp>=3.10,<4"]
 [project.optional-dependencies]
 dispider = ["Pillow>=9"]
 replay = ["av>=14", "Pillow>=9"]
+selection = ["av>=14", "Pillow>=9", "numpy>=1.24", "opencv-python-headless>=4.8,<5"]
 evaluation = ["av>=14", "Pillow>=9", "pyarrow>=18"]
 window = ["Pillow>=9", "torch>=2.6", "torchvision>=0.21", "transformers>=5.5,<6", "accelerate>=1.0,<2"]
 

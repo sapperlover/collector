@@ -64,7 +64,12 @@ class ProAssistStream:
         return ids
 
     def append_user_message(self, text: str) -> None:
-        pending = [*self.pending_messages, {"role": "user", "content": text}]
+        if text.startswith("Task knowledge:"):
+            self.knowledge = text
+            message = {"role": "system", "content": text}
+        else:
+            message = {"role": "user", "content": text}
+        pending = [*self.pending_messages, message]
         messages = [self.initial_messages[0], *pending] if not self.started else pending
         self.next_ids = self.message_ids(messages, first_turn=not self.started)
         self.pending_messages = pending
@@ -74,6 +79,7 @@ class ProAssistStream:
         self.started = False
         self.cache = None
         self.last_message = None
+        self.knowledge = ""
         self.pending_messages = []
         self.next_ids = self.initial_ids
         if self.model is not None:
@@ -133,7 +139,7 @@ class ProAssistStream:
         summary = self.summarize_progress(
             model_inputs, self.cache, max_length=max(1, min(SUMMARY_TOKENS, summary_room)),
         )
-        prefix = f"{SYSTEM_PROMPT} {summary}".strip()
+        prefix = " ".join(part for part in (SYSTEM_PROMPT, summary, self.knowledge) if part).strip()
         self.last_message = self.processor.chat_formatter.apply_chat_template(
             [{"role": "system", "content": prefix}],
         )

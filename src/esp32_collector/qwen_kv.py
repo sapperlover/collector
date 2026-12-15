@@ -132,8 +132,17 @@ class QwenVisualCache:
         prompt = self.processor.apply_chat_template(
             [{"role": "user", "content": content}], tokenize=False, add_generation_prompt=False,
         )
+        span = max(float(timestamps_s[-1]) - float(timestamps_s[0]), 1e-3)
+        clip_fps = (len(images) - 1) / span
+        video_metadata = [{
+            "fps": clip_fps,
+            "total_num_frames": len(images),
+            "frames_indices": list(range(len(images))),
+            "duration": span,
+        }]
         inputs = self.processor(
-            text=[prompt], videos=[list(images)], do_sample_frames=False, return_tensors="pt",
+            text=[prompt], videos=[list(images)], video_metadata=video_metadata,
+            do_sample_frames=False, return_tensors="pt",
         ).to(self.device)
         clip_tokens = inputs.input_ids.shape[1]
         if self.system_ids.shape[1] + clip_tokens > self.token_budget:
@@ -199,12 +208,20 @@ class QwenVisualCache:
         ids = self.text_ids([{"role": "user", "content": prompt}], generate=True)
         return self._decode(ids, limit=self.max_new_tokens, error="Qwen's planning prompt exceeds its context length")
 
-    def generate_reply(self, context: str, *, prompt: str, max_new_tokens: int | None = None) -> str:
+    def generate_reply(
+        self, context: str, *, prompt: str, max_new_tokens: int | None = None,
+        assistant_prefix: str = "",
+    ) -> str:
         """Generate a reply on demand without retaining the query in the visual cache."""
         message = f"{prompt}\nContext:\n{context}"
         ids = self.text_ids([{"role": "user", "content": message}], generate=True)
+        if assistant_prefix:
+            prefix_ids = self.tokenizer(assistant_prefix, add_special_tokens=False,
+                                        return_tensors="pt").input_ids.to(self.device)
+            ids = self.torch.cat((ids, prefix_ids), dim=1)
         limit = self.max_new_tokens if max_new_tokens is None else max_new_tokens
-        return self._decode(ids, limit=limit, error="Qwen's reply prompt exceeds its context length")
+        text = self._decode(ids, limit=limit, error="Qwen's reply prompt exceeds its context length")
+        return f"{assistant_prefix}{text}".strip() if assistant_prefix else text
 
 
 def load_kv_model(model_path: Path, *, device: str, system_prompt: str, token_budget: int, max_new_tokens: int):

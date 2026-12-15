@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 import json
 import math
+import re
 from time import perf_counter
 
 from .model_adapter import Frame, InferenceResult, InvalidImage, create_stream_app
@@ -43,24 +44,26 @@ The following context contains observations and dialogue."""
 
 PROBE_PROMPT = """Decide whether the proactive assistant should speak right now.
 If there is a pending user message, answer Yes when the current visual observations are sufficient
-to answer it. Otherwise answer Yes only when a new step, mistake, or timely piece of practical
-guidance should be spoken now, and do not repeat previous guidance.
+to answer it. Otherwise answer Yes only when a new step from task_knowledge, a mistake, or timely
+practical guidance should be spoken now, and do not repeat previous guidance.
 Answer only Yes or No.
-The following context contains observations and dialogue."""
+The following context contains observations, task knowledge, and dialogue."""
 
 
-REPLY_PROMPT = """You are a proactive first-person task assistant. Use the observed video and dialogue
-to produce one short, actionable response. Do not use passive filler such as
-"Let me know when you're ready" or "Let me know if you need help".
-If a pending user message asks a question, answer it directly. For a multiple-choice question,
-reply with only the option letter.
+REPLY_PREFIX = '{"reply": "'
 
-Return one JSON object:
-{"reply":"..."}
-Optionally include only the changed fields among "next_check_s", "focus", and "state".
-Omit fields that should keep their previous values. Use focus for the evidence to check next,
-and state for a concise progress summary. The check interval is in video seconds.
-The following context contains observations and dialogue."""
+REPLY_PROMPT = """You are a proactive first-person task assistant guiding the user step by step.
+Use the observed video, task_knowledge (if provided), and dialogue to speak ONE short, actionable
+sentence right now (next concrete step, correction, or direct answer). Do not repeat an instruction
+already given in dialogue. Do not use passive filler such as "Let me know when you're ready" or
+"Let me know if you need help".
+For a multiple-choice question, reply with only the option letter.
+
+Return one JSON object with "reply" as the FIRST and REQUIRED non-empty field:
+{"reply": "..."}
+Optionally include only changed fields among "next_check_s", "focus", and "state".
+Omit fields that should keep their previous values. The check interval is in video seconds.
+The following context contains observations, task knowledge, and dialogue."""
 
 
 @dataclass(frozen=True)
@@ -108,23 +111,37 @@ def parse_diff_reply(text: str, *, fallback_delay: float, minimum: float,
             data = None
     if isinstance(data, dict):
         reply = data.get("reply")
-        if not isinstance(reply, str) or not reply.strip():
-            return None
         delay = data.get("next_check_s")
         if type(delay) is not int and (type(delay) is not float or not math.isfinite(delay)):
             delay = fallback_delay
         focus, state = (data.get(key) for key in ("focus", "state"))
+        focus_val = focus.strip()[:400] if isinstance(focus, str) else None
+        state_val = state.strip()[:1200] if isinstance(state, str) else None
+        if not isinstance(reply, str) or not reply.strip():
+            if focus_val is not None or state_val is not None or "next_check_s" in data:
+                return Plan("wait", "", min(maximum, max(minimum, delay)), focus_val, state_val)
+            return None
         action = data.get("action")
         if action not in ("wait", "reply", "assist"):
             action = "reply"
         return Plan(
             action, reply.strip()[:4096], min(maximum, max(minimum, delay)),
-            focus.strip()[:400] if isinstance(focus, str) else None,
-            state.strip()[:1200] if isinstance(state, str) else None,
+            focus_val, state_val,
         )
     if raw.startswith(("{", "[")):
         return None
     return Plan("reply", raw[:4096], min(maximum, max(minimum, fallback_delay)), None, None)
+
+
+def _word_tokens(text: str) -> set[str]:
+    return set(re.findall(r"\w+", text.casefold()))
+
+
+def _token_jaccard(first: str, second: str) -> float:
+    a, b = _word_tokens(first), _word_tokens(second)
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
 
 
 class ProactiveStream:
@@ -132,14 +149,17 @@ class ProactiveStream:
         self, answer: Answer | None, *, window_frames: int, fps: float, check_seconds: float,
         max_check_seconds: float, history_turns: int, min_assist_gap: float, kv_cache=None,
         min_check_seconds: float = MIN_CHECK_SECONDS, decision_mode: str = "auto",
-        speak_threshold: float = 0.5, rearm_threshold: float = 0.3, clip_frames: int = 1,
+        speak_threshold: float = 0.5, rearm_threshold: float = 1.0, clip_frames: int = 1,
+        dedup_jaccard: float = 0.6,
     ):
         if (answer is None) == (kv_cache is None):
             raise ValueError("Provide either a window model or a visual KV cache")
         if decision_mode not in ("auto", "probe", "json"):
             raise ValueError("decision_mode must be auto, probe, or json")
-        if not 0.0 <= rearm_threshold <= speak_threshold <= 1.0:
-            raise ValueError("Thresholds must satisfy 0 <= rearm_threshold <= speak_threshold <= 1")
+        if not (0.0 <= speak_threshold <= 1.0 and 0.0 <= rearm_threshold <= 1.0):
+            raise ValueError("Thresholds must be between 0 and 1")
+        if not (0.0 <= dedup_jaccard <= 1.0):
+            raise ValueError("dedup_jaccard must be between 0 and 1")
         if clip_frames < 1:
             raise ValueError("clip_frames must be a positive frame count")
         if decision_mode == "auto":
@@ -157,6 +177,7 @@ class ProactiveStream:
         self.speak_threshold = speak_threshold
         self.rearm_threshold = rearm_threshold
         self.clip_frames = clip_frames
+        self.dedup_jaccard = dedup_jaccard
         self.frames: deque[tuple[Frame, float]] = deque(maxlen=window_frames)
         self.history: deque[dict] = deque(maxlen=history_turns)
         self.reset()
@@ -168,8 +189,10 @@ class ProactiveStream:
         self.next_check_at = 0.0
         self.pending_user: str | None = None
         self.new_user_turn = False
+        self.task_knowledge = ""
         self.focus = self.state = ""
         self.last_assistance = ""
+        self.recent_assistant: deque[str] = deque(maxlen=4)
         self.last_reply_at = -math.inf
         self.first_cached_frame = None
         self.prefill_ms = 0.0
@@ -180,9 +203,20 @@ class ProactiveStream:
             self.kv_cache.reset()
 
     def append_user_message(self, text: str):
+        if text.startswith("Task knowledge:"):
+            self.task_knowledge = text
+            return
         self.history.append({"role": "user", "text": text})
         self.pending_user = text
         self.new_user_turn = True
+
+    def _is_duplicate_assist(self, reply: str) -> bool:
+        normalized = " ".join(reply.casefold().split())
+        if normalized == self.last_assistance:
+            return True
+        if self.dedup_jaccard <= 0.0:
+            return False
+        return any(_token_jaccard(reply, prev) >= self.dedup_jaccard for prev in self.recent_assistant)
 
     def _clip_buffering(self) -> bool:
         return (self.kv_cache is not None and self.clip_frames > 1
@@ -264,6 +298,8 @@ class ProactiveStream:
             "dialogue": list(self.history),
             "pending_user_message": self.pending_user,
         }
+        if self.task_knowledge:
+            context["task_knowledge"] = self.task_knowledge
         return frames, json.dumps(context, ensure_ascii=False)
 
     def _result_ids(self) -> tuple[int, int]:
@@ -303,6 +339,7 @@ class ProactiveStream:
 
         if reply:
             self.history.append({"role": "assistant", "text": reply})
+            self.recent_assistant.append(reply)
             self.last_reply_at = timestamp_s
         first_id, last_id = self._result_ids()
         return InferenceResult(
@@ -340,7 +377,10 @@ class ProactiveStream:
                                "focus": self.focus, **cache_stats},
             )
 
-        raw = self.kv_cache.generate_reply(context_text, prompt=REPLY_PROMPT)
+        try:
+            raw = self.kv_cache.generate_reply(context_text, prompt=REPLY_PROMPT, assistant_prefix=REPLY_PREFIX)
+        except TypeError:
+            raw = self.kv_cache.generate_reply(context_text, prompt=REPLY_PROMPT)
         plan = parse_diff_reply(raw, fallback_delay=self.current_check_seconds,
                                 minimum=self.min_check_seconds, maximum=self.max_check_seconds)
         self.new_user_turn = False
@@ -361,13 +401,14 @@ class ProactiveStream:
                 action, reply = "reply", plan.reply
                 self.pending_user = None
             elif (timestamp_s - self.last_reply_at >= self.min_assist_gap
-                  and normalized != self.last_assistance):
+                  and not self._is_duplicate_assist(plan.reply)):
                 action, reply = "assist", plan.reply
                 self.armed = False
                 self.last_assistance = normalized
 
         if reply:
             self.history.append({"role": "assistant", "text": reply})
+            self.recent_assistant.append(reply)
             self.last_reply_at = timestamp_s
         first_id, last_id = self._result_ids()
         return InferenceResult(
@@ -387,7 +428,7 @@ class ProactiveStream:
             self.pending_user = None
             return "reply", plan.reply
         normalized = " ".join(plan.reply.casefold().split())
-        if timestamp_s - self.last_reply_at < self.min_assist_gap or normalized == self.last_assistance:
+        if timestamp_s - self.last_reply_at < self.min_assist_gap or self._is_duplicate_assist(plan.reply):
             return "wait", ""
         self.last_assistance = normalized
         return "assist", plan.reply
@@ -397,14 +438,14 @@ def create_app(
     answer: Answer | None, *, window_frames: int = 4, fps: float = 2.0, check_seconds: float = 1.0,
     max_check_seconds: float = 4.0, history_turns: int = 12, min_assist_gap: float = 2.0,
     kv_cache=None, settings: dict | None = None, min_check_seconds: float = MIN_CHECK_SECONDS,
-    decision_mode: str = "auto", speak_threshold: float = 0.5, rearm_threshold: float = 0.3,
-    clip_frames: int = 1,
+    decision_mode: str = "auto", speak_threshold: float = 0.5, rearm_threshold: float = 1.0,
+    clip_frames: int = 1, dedup_jaccard: float = 0.6,
 ):
     planner_settings = dict(
         window_frames=window_frames, fps=fps, check_seconds=check_seconds,
         max_check_seconds=max_check_seconds, history_turns=history_turns, min_assist_gap=min_assist_gap,
         decision_mode=decision_mode, speak_threshold=speak_threshold,
-        rearm_threshold=rearm_threshold, clip_frames=clip_frames,
+        rearm_threshold=rearm_threshold, clip_frames=clip_frames, dedup_jaccard=dedup_jaccard,
     )
     model = ProactiveStream(answer, kv_cache=kv_cache, min_check_seconds=min_check_seconds, **planner_settings)
     planner_settings["decision_mode"] = model.decision_mode

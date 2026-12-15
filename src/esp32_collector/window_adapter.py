@@ -67,8 +67,8 @@ def answer_frames(answer: Answer, frames: Sequence[Frame], prompt: str) -> str:
 def create_app(answer: Answer, *, window_frames: int = 4, fps: float = 1.0,
                settings: dict | None = None) -> web.Application:
     def configuration(size, rate):
-        if not 1 <= size <= sys.maxsize:
-            raise ValueError("window_frames must be a positive frame count")
+        if not 0 <= size <= sys.maxsize:
+            raise ValueError("window_frames must be a nonnegative frame count")
         if not math.isfinite(rate) or rate <= 0:
             raise ValueError("fps must be finite and positive")
         return {"mode": WINDOW_MODE, "settings": {**(settings or {}), "window_frames": size, "fps": rate}}
@@ -104,6 +104,7 @@ def create_app(answer: Answer, *, window_frames: int = 4, fps: float = 1.0,
             loop = asyncio.get_running_loop()
             counts = Counter(dict.fromkeys(COUNTERS, 0))
             frames: deque[Frame] = deque(maxlen=config["settings"]["window_frames"])
+            text_only = frames.maxlen == 0
             pending: asyncio.Queue[Query | None] = asyncio.Queue(PENDING_QUERIES + 1)
             max_queue_depth = 0
             session_id = uuid4().hex
@@ -119,7 +120,8 @@ def create_app(answer: Answer, *, window_frames: int = 4, fps: float = 1.0,
                 event = dict(version=VERSION, type=event_type, stream_id=stream_id,
                              pipeline_id=PIPELINE_ID, session_id=session_id, payload=payload)
                 if query is not None:
-                    event.update(frame_start_id=query.frames[0].frame_id, frame_end_id=query.frames[-1].frame_id)
+                    if query.frames:
+                        event.update(frame_start_id=query.frames[0].frame_id, frame_end_id=query.frames[-1].frame_id)
                     event["payload"] = {**payload, "request_id": query.request.request_id}
                 await asyncio.wait_for(socket.send_json(event), timeout=SEND_TIMEOUT)
 
@@ -150,15 +152,15 @@ def create_app(answer: Answer, *, window_frames: int = 4, fps: float = 1.0,
                             continue
                         elapsed_ms = (monotonic_ns() - inference_started_ns) / 1e6
                         count("windows")
-                        timestamp_s = query.frames[-1].timestamp_ns / NS
-                        await emit("status", {"state": "window_processed", "timestamp_s": timestamp_s,
+                        timing = {"timestamp_s": query.frames[-1].timestamp_ns / NS} if query.frames else {}
+                        await emit("status", {"state": "window_processed", **timing,
                                               "frame_count": len(query.frames),
                                               "queue_wait_ms": (started_ns - query.received_ns) / 1e6}, query)
                         await emit("metric", {"stage": "model", "name": "window_inference",
                                               "unit": "ms", "value": elapsed_ms}, query)
                         if text:
                             count("answers")
-                            await emit("message", {"text": text, "timestamp_s": timestamp_s}, query)
+                            await emit("message", {"text": text, **timing}, query)
                 except SOCKET_ERRORS:
                     await close_socket(socket, SEND_TIMEOUT, drain=False)
 
@@ -171,6 +173,8 @@ def create_app(answer: Answer, *, window_frames: int = 4, fps: float = 1.0,
                             if header.get("kind") == "audio":
                                 continue
                             frame = Frame.from_media(header, body)
+                            if text_only:
+                                raise ValueError("Text-only stream does not accept images")
                             if frame.frame_id <= last_id or frame.timestamp_ns <= last_ns:
                                 raise ValueError("Frame order changed")
                             await bind(frame.stream_id)
@@ -183,7 +187,7 @@ def create_app(answer: Answer, *, window_frames: int = 4, fps: float = 1.0,
                             received_ns = monotonic_ns()
                             control = decode_input(message.data)
                             if control.get("type") == "input.end":
-                                if not frames or stream_identity(control) != stream_id:
+                                if (not text_only and not frames) or stream_identity(control) != stream_id:
                                     raise ValueError("Invalid end-of-stream marker")
                                 pending.put_nowait(None)
                                 await worker
@@ -194,8 +198,9 @@ def create_app(answer: Answer, *, window_frames: int = 4, fps: float = 1.0,
                                 break
                             question = TextInput.from_event(control)
                             await bind(question.stream_id)
-                            if not frames or pending.qsize() >= PENDING_QUERIES:
-                                detail = "No video frame received yet" if not frames else "Question queue is full"
+                            needs_frame = not text_only and not frames
+                            if needs_frame or pending.qsize() >= PENDING_QUERIES:
+                                detail = "No video frame received yet" if needs_frame else "Question queue is full"
                                 await emit("status", {"state": "input_rejected", "request_id": question.request_id,
                                                       "detail": detail})
                                 continue
@@ -254,8 +259,10 @@ def main():
                         help="Proactive decision path; defaults to probe for KV context and json for windows")
     parser.add_argument("--speak-threshold", type=float, default=0.5,
                         help="Probe probability required to generate a proactive reply")
-    parser.add_argument("--rearm-threshold", type=float, default=0.3,
-                        help="Probe probability at or below which unsolicited assistance re-arms")
+    parser.add_argument("--rearm-threshold", type=float, default=1.0,
+                        help="Probe probability at or below which unsolicited assistance re-arms (1.0 disables lock)")
+    parser.add_argument("--dedup-jaccard", type=float, default=0.6,
+                        help="Suppress unsolicited replies whose word-token Jaccard similarity reaches this threshold")
     parser.add_argument("--clip-frames", type=int, default=None,
                         help="Frames per proactive KV clip; defaults to 2 for proactive KV and 1 otherwise")
     parser.add_argument("--window-input", choices=("image", "video"), default="image",
@@ -273,8 +280,10 @@ def main():
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     if args.mode == "proactive":
-        if not 0.0 <= args.rearm_threshold <= args.speak_threshold <= 1.0:
-            parser.error("Thresholds must satisfy 0 <= --rearm-threshold <= --speak-threshold <= 1")
+        if not (0.0 <= args.speak_threshold <= 1.0 and 0.0 <= args.rearm_threshold <= 1.0):
+            parser.error("--speak-threshold and --rearm-threshold must be between 0 and 1")
+        if not 0.0 <= args.dedup_jaccard <= 1.0:
+            parser.error("--dedup-jaccard must be between 0 and 1")
         clip_frames = args.clip_frames
         if clip_frames is None:
             clip_frames = 2 if args.proactive_context == "kv" else 1
@@ -323,13 +332,15 @@ def main():
         from .qwen_proactive import create_app as create_proactive_app
 
         settings.update(decision_mode=decision_mode, speak_threshold=args.speak_threshold,
-                        rearm_threshold=args.rearm_threshold, clip_frames=clip_frames)
+                        rearm_threshold=args.rearm_threshold, clip_frames=clip_frames,
+                        dedup_jaccard=args.dedup_jaccard)
         app = create_proactive_app(
             answer, window_frames=args.window_frames, fps=args.fps or 2.0, check_seconds=args.check_seconds,
             min_check_seconds=args.min_check_seconds, max_check_seconds=args.max_check_seconds,
             history_turns=args.history_turns, min_assist_gap=args.min_assist_gap, kv_cache=kv_cache,
             decision_mode=decision_mode, speak_threshold=args.speak_threshold,
-            rearm_threshold=args.rearm_threshold, clip_frames=clip_frames, settings=settings,
+            rearm_threshold=args.rearm_threshold, clip_frames=clip_frames,
+            dedup_jaccard=args.dedup_jaccard, settings=settings,
         )
     else:
         app = create_app(answer, window_frames=args.window_frames, fps=args.fps or 1.0, settings=settings)

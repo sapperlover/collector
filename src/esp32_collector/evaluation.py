@@ -14,9 +14,10 @@ from uuid import uuid4
 
 import aiohttp
 
-from .evaluation_data import DATASETS, EvaluationCase, PROASSIST_FPS, load_cases
+from .evaluation_data import DATASETS, EvaluationCase, PROASSIST_FPS, group_ovo_by_video, load_cases
 from .evaluation_view import EvaluationView
 from .events import MAX_EVENT_BYTES, ReturnEvents
+from .frame_selection import add_selection_arguments, selection_options, selected_frames
 from .protocol import AudioFrame, TextInput, decode_packet, encode_audio, encode_frame, encode_stream_end
 from .proassist_source import SOURCE_SIDE, SOURCE_TIMELINE, source_videos, use_source_videos
 from .qwen_proactive import MODE as PROACTIVE_MODE, PIPELINE_ID as PROACTIVE_PIPELINE_ID
@@ -86,6 +87,7 @@ async def run_case(
     status = "completed"
     sent_end = False
     replay_settings = dict(replay_options or {})
+    selection = {}
     if checkpoint_window is not None:
         replay_settings.setdefault("replay_mode", CHECKPOINT_MODE)
 
@@ -137,10 +139,14 @@ async def run_case(
                             await send_prompt(socket, case.start_s, case.prompt)
                         options = replay_settings.copy()
                         options.pop("replay_mode", None)
+                        options.pop("group_by_video", None)
+                        use_knowledge = bool(options.pop("proassist_knowledge", False))
                         playback_started_ns = monotonic_ns()
                         if checkpoint_window is not None:
                             window_frames, window_fps = checkpoint_window
-                            if replay_settings["replay_mode"] == UNIFORM_MODE:
+                            if "frame_selector" in options:
+                                samples = selection_samples(case, selection, options)
+                            elif replay_settings["replay_mode"] == UNIFORM_MODE:
                                 samples = uniform_samples(
                                     case.media, max_frame_bytes=4 * 1024 * 1024,
                                     start_s=case.start_s, stop_s=case.stop_s, **options,
@@ -156,6 +162,12 @@ async def run_case(
                             if case.media_timeline == SOURCE_TIMELINE:
                                 options["crop_video_side"] = options.pop("max_video_side", SOURCE_SIDE)
                             prompts = case.prompts
+                            if use_knowledge and case.knowledge:
+                                if prompts:
+                                    first_time = prompts[0][0]
+                                    prompts = (prompts[0], (first_time, case.knowledge), *prompts[1:])
+                                else:
+                                    prompts = ((case.start_s, case.knowledge),)
                             if window and case.prompt and case.stop_s is not None:
                                 prompts = (*prompts, (case.stop_s, case.prompt))
                             if prompts:
@@ -184,7 +196,7 @@ async def run_case(
                                 await socket.send_bytes(packet)
                                 media_packet_bytes += len(packet)
                         playback_finished_ns = monotonic_ns()
-                        if not frame_times:
+                        if not frame_times and replay_settings.get("uniform_frames") != 0:
                             raise ValueError("Replay produced no video frames")
                         if checkpoint_window is not None:
                             await send_prompt(socket, case.stop_s, case.prompt)
@@ -242,10 +254,12 @@ async def run_case(
         **case_metadata(case), "pipeline": pipeline, "stream_id": stream_id, "commands": commands,
         "status": status, "error": error, "frame_times_ns": frame_times, "events": returned,
         "replay_options": replay_settings, "playback_started_mono_ns": playback_started_ns,
+        **({"selection": selection} if selection else {}),
         "adapter_mode": ready.get("mode"), "adapter_settings": ready.get("settings"),
         "frame_upload_offsets_ns": [value - playback_started_ns for value in upload_times],
         "audio_file": audio_path, "stats": {
             "frames_sent": len(frame_times), "audio_sent": sent_audio, "audio_received": received_audio,
+            **({"selection_ms": selection["selection_ms"]} if selection else {}),
             "image_payload_bytes": image_payload_bytes, "media_packet_bytes": media_packet_bytes,
             "adapter_frames_received": adapter_counts.get("frames_received"),
             "adapter_frames_invalid": adapter_counts.get("frames_invalid"),
@@ -261,6 +275,16 @@ async def run_case(
             "total_ms": (finished_ns - before_connect_ns) / 1e6,
         },
     }
+
+
+async def selection_samples(case, metadata, options):
+    samples, details = await asyncio.to_thread(
+        selected_frames, case.media, start_s=case.start_s, stop_s=case.stop_s,
+        max_frame_bytes=4 * 1024 * 1024, **options,
+    )
+    metadata.update(details)
+    for sample in samples:
+        yield sample
 
 
 def selected_cases(args):
@@ -379,12 +403,19 @@ async def run(args):
     args.output.parent.mkdir(parents=True, exist_ok=True)
     timeout = aiohttp.ClientTimeout(total=None, connect=10)
     replay_options = video_options(args)
+    if getattr(args, "proassist_knowledge", False):
+        replay_options["proassist_knowledge"] = True
     window = args.pipeline == WINDOW_PIPELINE_ID
     proactive = args.pipeline == PROACTIVE_PIPELINE_ID
     replay_mode = getattr(args, "replay_mode", "realtime")
     checkpoint = replay_mode != "realtime"
     last_frame = replay_mode == LAST_FRAME_MODE
     uniform = replay_mode == UNIFORM_MODE
+    if getattr(args, "group_by_video", False):
+        if cases[0].dataset != "ovo-bench" or not window or checkpoint:
+            raise ValueError("--group-by-video requires OVO-Bench, --pipeline window and --replay-mode realtime")
+        cases = list(group_ovo_by_video(cases))
+        replay_options["group_by_video"] = True
     crop_side = getattr(args, "crop_video_side", None)
     if crop_side is not None:
         if not uniform or crop_side < 1 or "max_video_side" in replay_options:
@@ -404,7 +435,13 @@ async def run(args):
     if uniform:
         if "replay_fps" in replay_options:
             raise ValueError("--replay-mode uniform takes a fixed --window-frames count instead of --replay-fps")
-        replay_options["uniform_frames"] = getattr(args, "window_frames", None) or 32
+        frames = getattr(args, "window_frames", None)
+        replay_options["uniform_frames"] = 32 if frames is None else frames
+    if getattr(args, "uniform_interior", False):
+        if not uniform:
+            raise ValueError("--uniform-interior requires --replay-mode uniform")
+        replay_options["uniform_interior"] = True
+    replay_options.update(selection_options(args, replay_options))
     publish_url = args.publish_url
     if window:
         url = urlsplit(publish_url)
@@ -418,6 +455,8 @@ async def run(args):
             query["window_frames"] = replay_options["uniform_frames"]
         if getattr(args, "window_fps", None) is not None:
             query["fps"] = args.window_fps
+        elif "frame_selector" in replay_options:
+            query.setdefault("fps", 30)
         publish_url = url._replace(query=urlencode(query)).geturl()
     async with AsyncExitStack() as stack:
         output = stack.enter_context(args.output.open("a+b"))
@@ -447,8 +486,11 @@ async def run(args):
                                          required_mode=required_mode)
             if checkpoint:
                 settings = health.get("settings") or {}
+                if "high_frames" in replay_options and settings.get("window_input") == "video":
+                    raise ValueError("Mixed quality requires --window-input image on the window adapter")
                 frames, fps = settings.get("window_frames"), settings.get("fps")
-                if type(frames) is not int or frames < 1 or type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0:
+                if (type(frames) is not int or frames < (0 if uniform else 1)
+                        or type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0):
                     raise ValueError("The adapter did not report valid window settings")
                 if uniform and frames != replay_options["uniform_frames"]:
                     raise ValueError("The adapter did not accept the requested uniform frame count")
@@ -502,10 +544,19 @@ def main() -> None:
     runner.add_argument("--resume", action="store_true", help="Continue in the same JSONL, skipping completed cases")
     runner.add_argument("--replay-mode", choices=REPLAY_MODES, default="realtime",
                         help="Play at source speed, send a recent window or last frame, or sample the full interval")
+    runner.add_argument("--group-by-video", action="store_true",
+                        help="Play each OVO-Bench video once, submitting each question at its checkpoint")
+    runner.add_argument("--uniform-interior", action="store_true",
+                        help="Sample the internal boundaries of equal sections (two frames at one-third and two-thirds)")
     add_video_arguments(runner)
-    runner.add_argument("--window-frames", type=int, help="Override the frame count per question for --pipeline window")
+    runner.add_argument("--window-frames", type=int,
+                        help="Override the frame count for --pipeline window (0 for text-only uniform evaluation)")
     runner.add_argument("--window-fps", type=float, help="Override the model-side sampling rate for --pipeline window")
-    runner.add_argument("--crop-video-side", type=int, help="Center-crop uniform replay frames to this square side")
+    runner.add_argument("--crop-video-side", "--low-side", type=int,
+                        help="Square crop side (default 128 for visual selection)")
+    add_selection_arguments(runner)
+    runner.add_argument("--proassist-knowledge", action="store_true",
+                        help="Inject ProAssist inferred task knowledge after the first user turn")
     runner.add_argument("--audio-dir", type=Path, help="Save returned 24 kHz mono float32 PCM here")
     runner.add_argument("--settle-seconds", type=float, default=5.0, help="Time to wait for final replies")
     runner.add_argument("--view-port", type=int, help="Serve a read-only live view on localhost (0 picks a port)")
@@ -575,8 +626,9 @@ def main() -> None:
             if args.window_frames is not None or args.window_fps is not None:
                 if args.pipeline != WINDOW_PIPELINE_ID:
                     raise ValueError("--window-frames and --window-fps require --pipeline window")
-                if args.window_frames is not None and args.window_frames < 1:
-                    raise ValueError("--window-frames must be positive")
+                minimum_frames = 0 if args.replay_mode == UNIFORM_MODE else 1
+                if args.window_frames is not None and args.window_frames < minimum_frames:
+                    raise ValueError("--window-frames must be positive (0 is allowed in uniform replay)")
                 if args.window_fps is not None and (not math.isfinite(args.window_fps) or args.window_fps <= 0):
                     raise ValueError("--window-fps must be finite and positive")
             if args.proassist_source_manifest is not None and args.replay_fps is None:

@@ -389,6 +389,62 @@ RUN_DIR="$EVENTS_DIR/qwen-egoschema-uniform32-384-q60"
 
 ActiveEye 表 3 使用 384 × 384、4 fps 的固定采样上传，并在视觉编码后对特征做空间下采样。三分钟视频按 4 fps 会产生约 720 帧。对齐这组实验需要支持按块编码、特征下采样和整段特征问答的后端。若同时比较论文功耗，还需采集端的功耗测量。 [ActiveEye 表 3](https://ora.ox.ac.uk/objects/uuid%3A0f8b5d71-8e44-43bf-b552-fc3ba25c876c/files/scz30pw303#page=17)
 
+### EgoSchema 视觉选帧与混合画质
+
+在回放机器上安装 `"$VENV/bin/python" -m pip install -e '.[selection]'`。选帧只使用源视频，不读取问题、选项或答案。云端沿用 Qwen 的 `--window-input image` 模式，无需安装选帧依赖。沿用上文的 SSH 隧道，下面的命令只测一道题。
+
+```bash
+RUN_DIR="$EVENTS_DIR/egoschema-residual-diff-16f-64-384"
+"$VENV/bin/esp32-eval" run --dataset egoschema --manifest "$DATASET_DIR/egoschema/questions.json" \
+  --pipeline window --replay-mode uniform --window-frames 16 --window-fps 30 \
+  --candidate-fps 4 --frame-selector flow-residual --quality-policy diff \
+  --low-side 64 --high-side 384 --high-frames 2 --jpeg-quality 60 \
+  --publish-url ws://127.0.0.1:28144/ingest --settle-seconds 120 --limit 1 --resume \
+  --output "$RUN_DIR/records.jsonl" &&
+"$VENV/bin/esp32-eval" score "$RUN_DIR/records.jsonl" --output "$RUN_DIR/report.json"
+```
+
+`--replay-mode uniform` 提供固定总帧数和一次整段问答。`--frame-selector` 决定实际发送时刻。`--candidate-fps` 是本地分析频率，默认 4。服务端的 `--window-fps` 应足够高，避免再次丢弃相邻入选帧。
+
+| 选帧方法 | 规则 |
+|---|---|
+| `uniform` | 保留原均匀采样的精确时间点。计算运动时与约一个候选间隔前的源帧比较。 |
+| `diff` | 选每段 128×128 灰度图平均绝对差最大的候选帧。 |
+| `diff-trigger` | 取每段首次超过历史阈值的帧，未触发时取段尾。阈值为过去约 4 秒归一化帧差的中位数加上 `max(2 × MAD, 0.02)`。 |
+| `flow` / `flow-residual` | 追踪最多 64 个角点，按稀疏 LK 位移幅值的第 75 百分位选段内峰值。后者先减去全局中位位移。 |
+| `diversity` | 用 4×4 分块 RGB 均值表示图像。首段选中间帧，之后每段选择距离已选帧集合最远的候选。 |
+| `kmeans` | 对全片分块 RGB 特征做确定性 K-Means，选各簇中心附近的真实帧，按时间排序。重复画面导致空簇时按时间间隙补齐。 |
+
+分段方法按总帧数均分视频，每段取一帧，候选充足时与上帧至少间隔 1 秒。默认 `--quality-policy fixed` 全部使用同一画质，此时去掉 `--high-side` 和 `--high-frames`。`--low-side` 是 `--crop-video-side` 的别名。启用选帧或混合画质时默认基础边长 128，高清边长 384。
+
+混合画质将入选帧按时间顺序分为 `--high-frames` 组，每组升级一帧。用 `--quality-policy uniform` 升级组内中间帧作为对照，或用 `diff`、`flow`、`flow-residual`、`diversity` 升级组内相应分数最高的帧。全零时取中间帧。只比较画质分配时固定 `--frame-selector uniform`。每种设置使用独立输出文件，`--resume` 会校验参数。
+
+这是离线回放。第一遍解码做筛选，第二遍按入选时间戳从原图裁剪并编码 JPEG，不会将低清 JPEG 放大成高清。记录中 `selection` 包含候选数、逐帧边长、可用的分数和 JPEG 字节数，顺序与 `frame_times_ns` 一致。报告的 `selection_ms` 含第一遍解码，`replay_ms` 还包括第二遍解码、编码及上传。用 `transport.media_bytes_per_question` 比较含协议头的实际媒体字节数。该实验不测量设备功耗和切换采集分辨率的延迟。
+
+### EgoSchema 云端单机 B0–B8
+
+云端运行目录为 `~/esp32sense/collector-egoschema`，视频和题库位于 `~/datasets/egoschema`。脚本默认用 `~/.venvs/collector-window/bin/python`，优先加载当前项目的 `src` 和 `deps`。其他机器可以用 `PYTHON` 指定安装了 `.[selection,window]` 的解释器，并通过 `--root` 和 `--model` 指定数据与权重目录。
+
+| 编号 | 选帧 | 画质分配 |
+|---|---|---|
+| B0–B4 | 依次为均匀、分段最大帧差、LK 光流、残差光流、特征去重 | 8 帧 × 256px |
+| B5–B7 | 同一组 16 个均匀时刻 | 14 帧 × 64px，2 帧 × 384px，依次按固定位置、帧差、光流分配高清 |
+| B8 | 同 B6，高清位置也相同 | 14 帧 × 128px，2 帧 × 384px |
+
+每段视频解码一次，四个 CPU 进程并行准备不同视频，GPU 只加载一次 Qwen3-VL-8B-Instruct。候选频率 4fps，JPEG Q60。每组分别封包、解包并独立问答，直接在进程内调用模型。无需启动 WebSocket 服务或 SSH 隧道。报告里的字节数是按现有协议封装后的大小，未经过网络。
+
+```bash
+cd ~/esp32sense/collector-egoschema
+# 仅小测
+bash benchmarks/run-egoschema-baselines.sh --limit 8
+# 全量 500 题，断开 SSH 后继续运行
+mkdir -p logs
+tmux new-session -d -s ego-b0-b8 'bash benchmarks/run-egoschema-baselines.sh --full >> logs/full.log 2>&1'
+tail -f logs/full.log
+```
+
+未指定 `--full` 时默认仅跑 3 题。正式输出为 `logs/egoschema-B0-B8-full/`，与小测分开。每次回答后写入对应组的 `records.jsonl`。中断后重新执行同一命令会跳过已完成的题目与组别。运行结束生成各组 `report.json` 和总表 `summary.json`。换配置时使用新的 `--output` 路径。可用 `--workers` 调整预处理并行度。单题 `shared_prepare_s` 由九组共享，不能按组累加。`timing.json` 记录最近一次实际执行推理的耗时，含模型加载和流水线启动开销。
+
 ### Qwen 主动辅助与 ProAssist 评测
 
 Qwen 主动模式按源视频时间触发检查。每次根据已看到的画面、对话和任务摘要决定等待、回应用户或主动提供帮助，并指定下次检查的间隔和要观察的内容。新用户消息进入同一会话，并触发下一次有画面的检查。采集帧率由回放参数固定。[Foresight](https://arxiv.org/abs/2610.03123)

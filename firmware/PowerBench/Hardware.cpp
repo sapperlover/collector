@@ -1,0 +1,151 @@
+#include "Hardware.h"
+#include <driver/i2s_pdm.h>
+#include <img_converters.h>
+#include <driver/pulse_cnt.h>
+
+static bool running;
+static i2s_chan_handle_t mic;
+
+bool cameraOn(int size, int quality, bool continuous, int xclk, int pllDiv) {
+  if (!psramFound() || running) return false;
+  camera_config_t c{};
+  // XIAO ESP32-S3 Sense, OV3660 expansion board.
+  c.pin_pwdn = c.pin_reset = -1;
+  c.pin_xclk = 10;
+  c.pin_sccb_sda = 40;
+  c.pin_sccb_scl = 39;
+  c.pin_d0 = 15; c.pin_d1 = 17; c.pin_d2 = 18; c.pin_d3 = 16;
+  c.pin_d4 = 14; c.pin_d5 = 12; c.pin_d6 = 11; c.pin_d7 = 48;
+  c.pin_vsync = 38; c.pin_href = 47; c.pin_pclk = 13;
+  c.xclk_freq_hz = xclk * 1000000;
+  c.ledc_timer = LEDC_TIMER_0;
+  c.ledc_channel = LEDC_CHANNEL_0;
+  c.pixel_format = PIXFORMAT_JPEG;
+  c.frame_size = size == 2 ? FRAMESIZE_128X128 : size ? FRAMESIZE_VGA : FRAMESIZE_QVGA;
+  c.jpeg_quality = quality;
+  c.fb_location = CAMERA_FB_IN_PSRAM;
+  c.fb_count = continuous ? 2 : 1;
+  c.grab_mode = continuous ? CAMERA_GRAB_LATEST : CAMERA_GRAB_WHEN_EMPTY;
+  if (esp_camera_init(&c) != ESP_OK) return false;
+  running = true;
+  auto s = esp_camera_sensor_get();
+  if (!s || s->id.PID != OV3660_PID || s->set_vflip(s, 1) != 0 ||
+      (pllDiv != 1 && (!s->set_pll ||
+       s->set_pll(s, 0, xclk == 16 ? 24 : 30, pllDiv, 0, 3, 0, 1, xclk == 16 ? 8 : 10)))) {
+    cameraOff();
+    return false;
+  }
+  return true;
+}
+
+bool cameraStandby(bool standby) {
+  sensor_t *s = esp_camera_sensor_get();
+  int bit = standby ? 0x40 : 0;
+  return running && s && s->set_reg(s, 0x3008, 0x40, bit) == 0 &&
+         s->get_reg(s, 0x3008, 0x40) == bit;
+}
+
+bool cameraOff(bool standby) {
+  if (!running) return true;
+  bool ok = !standby || cameraStandby(true);
+  running = false;
+  if (esp_camera_deinit() != ESP_OK) ok = false;
+  // No dedicated PWDN pin. Stop the sensor clock, do not claim rail isolation.
+  pinMode(10, OUTPUT);
+  digitalWrite(10, LOW);
+  return ok;
+}
+
+bool micOn() {
+  i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+  if (i2s_new_channel(&channel, nullptr, &mic) != ESP_OK) return false;
+  i2s_pdm_rx_config_t pdm{};
+  pdm.clk_cfg = I2S_PDM_RX_CLK_DEFAULT_CONFIG(16000);
+  pdm.slot_cfg = I2S_PDM_RX_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO);
+  pdm.gpio_cfg.clk = GPIO_NUM_42;
+  pdm.gpio_cfg.din = GPIO_NUM_41;
+  return i2s_channel_init_pdm_rx_mode(mic, &pdm) == ESP_OK && i2s_channel_enable(mic) == ESP_OK;
+}
+
+void micOff() {
+  if (mic) {
+    i2s_channel_disable(mic);
+    i2s_del_channel(mic);
+    mic = nullptr;
+  }
+}
+
+// B11 compares a 1/8-scale luminance thumbnail against the last selected frame.
+static uint16_t *thumb;
+static uint8_t *reference;
+static bool haveReference;
+
+bool prepareSelector(bool vga) {
+  size_t n = vga ? 80 * 60 : 40 * 30;
+  thumb = (uint16_t *)ps_malloc(n * 2);
+  reference = (uint8_t *)ps_malloc(n);
+  return thumb && reference;
+}
+
+int frameChange(camera_fb_t *frame, int threshold) {
+  if (frame->width > 640 || frame->height > 480 ||
+      !jpg2rgb565(frame->buf, frame->len, (uint8_t *)thumb, JPG_SCALE_8X)) return -1;
+  size_t n = frame->width * frame->height / 64;
+  auto gray = [](uint16_t p) {
+    return (uint8_t)((((p >> 11) * 8) * 2 + ((p >> 5) & 63) * 20 + (p & 31) * 8) / 8);
+  };
+  uint32_t diff = 0;
+  if (haveReference) {
+    for (size_t i = 0; i < n; ++i) diff += abs((int)gray(thumb[i]) - reference[i]);
+    if (diff < threshold * n) return 0;
+  }
+  for (size_t i = 0; i < n; ++i) reference[i] = gray(thumb[i]);
+  haveReference = true;
+  return 1;
+}
+
+// One continuous run per boot. PCNT observes VSYNC even when BLE/TCP stalls
+// the consumer. Count hardware pulses separately from buffers read and sent.
+static pcnt_unit_handle_t vsyncUnit;
+bool prepareTiming(int milliFps, int xclk, int pllDiv, int &hts, int &vts) {
+  sensor_t *s = esp_camera_sensor_get();
+  if (!s || s->id.PID != OV3660_PID) return false;
+  hts = s->get_reg(s, 0x380c, 0x0fff);
+  vts = s->get_reg(s, 0x380e, 0xffff);
+  if (hts <= 0 || vts <= 0) return false;
+  if (milliFps) {
+    int64_t divisor = (int64_t)hts * milliFps;
+    // Match esp32-camera's OV3660 JPEG PLL, including its 16 MHz special case.
+    int64_t sysMilliHz = (int64_t)xclk * 1000000000 * (xclk == 16 ? 24 : 30) / (12 * pllDiv);
+    int target = (sysMilliHz + divisor / 2) / divisor;
+    if (target < vts || target > 65535 ||
+        s->set_reg(s, 0x380e, 0xffff, target) != 0 ||
+        s->get_reg(s, 0x380e, 0xffff) != target) return false;
+    vts = target;
+  }
+  pcnt_unit_config_t unit{};
+  unit.low_limit = -30000;
+  unit.high_limit = 30000;
+  unit.flags.accum_count = 1;
+  pcnt_chan_config_t input{};
+  input.edge_gpio_num = 38;
+  input.level_gpio_num = -1;
+  pcnt_channel_handle_t chan;
+  return pcnt_new_unit(&unit, &vsyncUnit) == ESP_OK &&
+         pcnt_new_channel(vsyncUnit, &input, &chan) == ESP_OK &&
+         pcnt_channel_set_edge_action(chan, PCNT_CHANNEL_EDGE_ACTION_INCREASE,
+                                      PCNT_CHANNEL_EDGE_ACTION_HOLD) == ESP_OK &&
+         pcnt_unit_add_watch_point(vsyncUnit, 30000) == ESP_OK &&
+         pcnt_unit_enable(vsyncUnit) == ESP_OK;
+}
+
+bool beginCounting() {
+  return pcnt_unit_clear_count(vsyncUnit) == ESP_OK && pcnt_unit_start(vsyncUnit) == ESP_OK;
+}
+
+int endCounting() {
+  int count = 0;
+  if (pcnt_unit_stop(vsyncUnit) != ESP_OK ||
+      pcnt_unit_get_count(vsyncUnit, &count) != ESP_OK) return -1;
+  return count;
+}

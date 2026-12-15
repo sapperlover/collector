@@ -171,10 +171,12 @@ def video_frames(container, stream, origin, start_ns, stop_ns, replay_fps, filte
         raise _NoVideoFrames("Replay interval contains no video frames")
 
 
-def _uniform_frames(frames, duration_ns, count):
-    # Pick the frame nearest each evenly spaced target, including both ends.
-    targets = ([duration_ns // 2] if count == 1
-               else [i * duration_ns // (count - 1) for i in range(count)])
+def _uniform_frames(frames, duration_ns, count, *, interior=False):
+    # Pick the frame nearest each evenly spaced target.
+    if interior or count == 1:
+        targets = [i * duration_ns // (count + 1) for i in range(1, count + 1)]
+    else:
+        targets = [i * duration_ns // (count - 1) for i in range(count)]
     selected = 0
     last_selected = -1
     previous = None
@@ -199,12 +201,12 @@ def _uniform_frames(frames, duration_ns, count):
 
 def images(container, stream, origin, max_frame_bytes, start_ns, stop_ns, replay_fps=None,
            max_video_side=None, *, jpeg_quality=None, crop_video_side=None,
-           filter_ns=None, last_only=False, uniform_frames=None) -> Iterator[ReplaySample]:
+           filter_ns=None, last_only=False, uniform_frames=None, uniform_interior=False) -> Iterator[ReplaySample]:
     frames = video_frames(container, stream, origin, start_ns, stop_ns, replay_fps, filter_ns)
     if last_only:
         frames = deque(frames, maxlen=1)
     if uniform_frames is not None:
-        frames = _uniform_frames(frames, stop_ns - start_ns, uniform_frames)
+        frames = _uniform_frames(frames, stop_ns - start_ns, uniform_frames, interior=uniform_interior)
     for frame, timestamp_ns in frames:
         with frame.to_image() as image:
             if crop_video_side is not None:
@@ -251,6 +253,7 @@ def read_media(
     *, replay_fps: float | None = None, max_video_side: int | None = None,
     jpeg_quality: int | None = None, crop_video_side: int | None = None,
     seek_ns: int | None = None, last_only: bool = False, uniform_frames: int | None = None,
+    uniform_interior: bool = False,
 ) -> Iterator[ReplaySample]:
     if path.suffix.lower() == ".arrow":
         if uniform_frames is not None:
@@ -291,7 +294,7 @@ def read_media(
             picture = images(video, video.streams.video[0], origin, max_frame_bytes, start_ns, stop_ns,
                              replay_fps, max_video_side, jpeg_quality=jpeg_quality,
                              crop_video_side=crop_video_side, filter_ns=None if last_only else seek_ns,
-                             last_only=last_only, uniform_frames=uniform_frames)
+                             last_only=last_only, uniform_frames=uniform_frames, uniform_interior=uniform_interior)
             if include_audio and video.streams.audio:
                 # Read each track independently so samples can be merged by send time.
                 with av.open(str(path)) as audio:
@@ -348,12 +351,16 @@ def last_checkpoint_frame(path, max_frame_bytes, start_ns, stop_ns, max_video_si
 async def uniform_samples(
     path: Path, *, max_frame_bytes: int, start_s: float, stop_s: float, uniform_frames: int,
     max_video_side: int | None = None, crop_video_side: int | None = None, jpeg_quality: int | None = None,
+    uniform_interior: bool = False,
 ) -> AsyncIterator[ReplaySample]:
     """Uniformly sample the full interval before any upload, without real-time pacing."""
+    if uniform_frames == 0:
+        return
     frames = await asyncio.to_thread(
         lambda: list(read_media(path, False, max_frame_bytes, round(start_s * NS), round(stop_s * NS),
                                 max_video_side=max_video_side, crop_video_side=crop_video_side,
-                                jpeg_quality=jpeg_quality, uniform_frames=uniform_frames)),
+                                jpeg_quality=jpeg_quality, uniform_frames=uniform_frames,
+                                uniform_interior=uniform_interior)),
     )
     for sample in frames:
         yield sample

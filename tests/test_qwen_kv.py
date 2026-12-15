@@ -127,8 +127,8 @@ class FakeProcessor:
         self.template_calls.append(messages)
         return "PROMPT"
 
-    def __call__(self, text, images=None, videos=None, do_sample_frames=None, return_tensors=None):
-        self.calls.append({"text": text, "images": images, "videos": videos,
+    def __call__(self, text, images=None, videos=None, video_metadata=None, do_sample_frames=None, return_tensors=None):
+        self.calls.append({"text": text, "images": images, "videos": videos, "video_metadata": video_metadata,
                            "do_sample_frames": do_sample_frames, "return_tensors": return_tensors})
         if videos is not None:
             ids = [0] * self.video_tokens

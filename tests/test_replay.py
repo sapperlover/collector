@@ -248,6 +248,40 @@ class ReplayStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("upload_fps", report["transport"][0])
         self.assertNotIn("upload_schedule_delay_ms", {row["name"] for row in report["telemetry"]})
 
+    async def test_grouped_ovo_replay_sends_one_stream_and_scores_shared_checkpoints(self):
+        windows = []
+
+        def answer(images, question):
+            windows.append((question, len(images), images[-1].size))
+            return question
+
+        async with TestServer(create_window_app(answer, window_frames=4, fps=10)) as server:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                clip = root / "clip.mp4"
+                make_clip(clip, with_audio=False)
+                cases = [
+                    EvaluationCase("ovo-bench", label, "clip", clip, label, ({
+                        "id": label, "task": "OCR", "kind": "choice", "expected": label,
+                        "start_s": 0, "end_s": cutoff,
+                    },), stop_s=cutoff)
+                    for label, cutoff in (("C", 0.2), ("A", 0.1), ("B", 0.1))
+                ]
+                options = Namespace(publish_url=str(server.make_url("/ingest").with_scheme("ws")), pipeline="window",
+                                    replay_fps=10, jpeg_quality=100, resume=True, group_by_video=True,
+                                    settle_seconds=3, audio_dir=None, view_port=None, output=root / "records.jsonl")
+                with patch("esp32_collector.evaluation.selected_cases", return_value=cases):
+                    await run(options)
+                    await run(options)
+                result = json.loads(options.output.read_text())
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["frame_times_ns"], [0, 100_000_000, 200_000_000])
+        self.assertEqual([command["media_time_s"] for command in result["commands"]], [0.1, 0.1, 0.2])
+        self.assertEqual(windows, [("A", 2, (WIDTH, HEIGHT)), ("B", 2, (WIDTH, HEIGHT)), ("C", 3, (WIDTH, HEIGHT))])
+        predictions = score_records([result])["predictions"]
+        self.assertEqual([(row["case_id"], row["score"]) for row in predictions], [("A", 1), ("B", 1), ("C", 1)])
+
     async def test_checkpoint_replay_widens_seek_when_fewer_frames_are_available(self):
         with tempfile.TemporaryDirectory() as directory:
             clip = Path(directory) / "clip.mp4"

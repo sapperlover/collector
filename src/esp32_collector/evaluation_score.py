@@ -49,30 +49,41 @@ def score_records(records: Iterable[dict]) -> dict:
     predictions = []
     measurements = defaultdict(list)
     transport = defaultdict(Counter)
+    selection_settings = {}
 
     for record in records:
         dataset, pipeline = record["dataset"], record["pipeline"]
         replay_mode = record.get("replay_options", {}).get("replay_mode", "realtime")
+        key = dataset, pipeline, replay_mode
+        options = record.get("replay_options", {})
+        selection = options if "frame_selector" in options else None
+        if selection_settings.setdefault(key, selection) != selection:
+            raise ValueError("Score different frame selection settings in separate files")
         status = record["status"]
         statuses[status] += 1
         targets = record["targets"]
         events = record["events"]
         frame_times = record["frame_times_ns"]
-        values = [(source_time(event, frame_times), event["payload"]["text"]) for event in events
-                  if event["type"] == "message" and event["payload"]["text"].strip()]
+        messages = [event for event in events if event["type"] == "message" and event["payload"]["text"].strip()]
+        values = [(source_time(event, frame_times), event["payload"]["text"]) for event in messages]
+        by_request = {event["payload"]["request_id"]: value for event, value in zip(messages, values)
+                      if "request_id" in event["payload"]}
         used = set()
         for target in targets:
             start, end = target["start_s"], target["end_s"]
-            candidates = [] if status != "completed" else [
-                (i, ts, value) for i, (ts, value) in enumerate(values)
-                if i not in used and ((ts is None and len(targets) == 1) or
-                                      (ts is not None and start <= ts <= end))
-            ]
-            if candidates:
-                index, when, text = candidates[-1]
-                used.add(index)
-            else:
-                when, text = None, ""
+            when, text = None, ""
+            if status == "completed" and "request_id" in target:
+                ts, value = by_request.get(target["request_id"], (None, ""))
+                if ts is not None and start <= ts <= end:
+                    when, text = ts, value
+            elif status == "completed":
+                for index in reversed(range(len(values))):
+                    ts, value = values[index]
+                    if index not in used and ((ts is None and len(targets) == 1) or
+                                              (ts is not None and start <= ts <= end)):
+                        when, text = ts, value
+                        used.add(index)
+                        break
             group = groups[(dataset, pipeline, target["task"], target["kind"])]
             group["targets"] += 1
             group["answered"] += bool(text)
@@ -92,7 +103,8 @@ def score_records(records: Iterable[dict]) -> dict:
             group["exact"] += correct
             group["score"] += score
             predictions.append({
-                "dataset": dataset, "pipeline": pipeline, "case_id": record["id"], "target_id": target["id"],
+                "dataset": dataset, "pipeline": pipeline, "case_id": target.get("case_id", record["id"]),
+                "target_id": target["id"],
                 "task": target["task"], "status": status, "expected": expected, "answer": text or None,
                 "media_time_s": when, "parsed_answer": predicted, "score": score,
             })
@@ -165,6 +177,9 @@ def score_records(records: Iterable[dict]) -> dict:
     transport_rows = []
     for (dataset, pipeline, replay_mode), totals in sorted(transport.items()):
         row = dict(dataset=dataset, pipeline=pipeline, **totals)
+        settings = selection_settings[dataset, pipeline, replay_mode]
+        if settings:
+            row["replay_options"] = settings
         if replay_mode != "realtime":
             row.update(replay_mode=replay_mode, media_bytes_per_question=totals["media_packet_bytes"] / totals["cases"])
             transport_rows.append(row)

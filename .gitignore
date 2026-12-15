@@ -10,3 +10,7 @@ docs/paper/*
 logs/
 SimpleStream/
 foresight/
+# Local power bench credentials and measurements
+firmware/PowerBench/secrets.h
+power-results/
+firmware/backups/

@@ -1,0 +1,146 @@
+"""Match PowerBench rows to a recorded Power Profiler session, in time order."""
+import argparse
+import csv
+from datetime import datetime
+import json
+import math
+from pathlib import Path
+import zipfile
+
+from .profiles import BLE, WAKE, WIFI_DATA, OFF, SIZES, PS
+
+
+def window(row):
+    cfg = row['config']
+    mode = cfg['mode']
+    if 'start_epoch_s' in row:
+        start = row['start_epoch_s']
+    elif row.get('device', {}).get('revision', 1) == 1 and 'ack_ms' in row:
+        # Legacy 2026-12-15 logs did not store the estimated gate explicitly.
+        start = (datetime.fromisoformat(row['time']).timestamp() +
+                 (20 if mode in BLE else 3) + row['ack_ms']/2000)
+    else:
+        raise ValueError('Missing measurement start time')
+    return start, cfg['seconds']
+
+
+class Recording:
+    def __init__(self, archive):
+        meta = json.loads(archive.read('metadata.json'))
+        if meta['formatVersion'] != 2:
+            raise ValueError('Expected a Power Profiler format v2 session')
+        self.rate = int(meta['metadata']['samplesPerSecond'])
+        self.epoch = meta['metadata']['startSystemTime']/1000
+        self.raw = archive.open('session.raw')
+        self.pos = 0
+        self.n = archive.getinfo('session.raw').file_size // 6
+
+    def integrate(self, start, seconds):
+        import numpy as np
+        lo = round((start-self.epoch)*self.rate)
+        hi = lo+seconds*self.rate
+        if lo < self.pos or hi > self.n:
+            raise ValueError('Non-monotonic or uncovered interval. Check JSONL and PPK2 timestamps.')
+        # Sequential decompression, bounded memory even for hour-long recordings.
+        total = center = 0.0
+        peak = -math.inf
+        while self.pos < hi:
+            stop = min(hi, self.pos + 500_000)
+            raw = self.raw.read((stop-self.pos)*6)
+            if len(raw) != (stop-self.pos)*6:
+                raise ValueError('Truncated PPK2 session')
+            begin = max(self.pos, lo)
+            if stop > begin:
+                a = np.frombuffer(raw, dtype=[('ua', '<f4'), ('digital', '<u2')])['ua']
+                x = a[begin-self.pos:]
+                if not np.isfinite(x).all():
+                    raise ValueError('Invalid current samples in measurement interval')
+                total += x.sum(dtype='f8')
+                peak = max(peak, float(x.max()))
+                left, right = max(begin, lo+self.rate), min(stop, hi-self.rate)
+                if left < right:
+                    center += a[left-self.pos:right-self.pos].sum(dtype='f8')
+            self.pos = stop
+        return total/(hi-lo)/1000, center/(hi-lo-2*self.rate)/1000, peak/1000
+
+
+def metrics(row, recording, voltage):
+    cfg = row['config']
+    dev = row.get('device', {})
+    mode = cfg['mode']
+    n = row.get('received')
+    issues = list(row.get('issues', []))
+    result = dict(case=row.get('case'), time=row['time'], mode=f'B{mode}',
+                  link='BLE' if mode in BLE else 'WiFi' if mode in WIFI_DATA | {2,5} else 'off',
+                  ps=cfg['ps'], wifi_ps=PS[cfg['ps']], cpu_MHz=cfg.get('cpu',240), idle_MHz=cfg.get('idle',240),
+                  camera_off=OFF[cfg.get('off',0)], size=SIZES[cfg['vga']].upper(),
+                  xclk_MHz=cfg.get('xclk',20), pll_div=cfg.get('pll',1), listen=cfg.get('listen',0),
+                  ble_gap_ms=cfg.get('gap',4) if mode in (10,12) else None,
+                  ble_target_ms=cfg.get('interval') or None, mtu=dev.get('mtu') or None,
+                  ble_actual_ms=(dev.get('interval_units',0)*1.25 or None),
+                  align_ms=dev.get('align_ms',0), ble_retries=dev.get('ble_retries'), send_ms=dev.get('send_ms'),
+                  max_send_ms=dev.get('max_send_ms'), stale=dev.get('stale'), active_ms=dev.get('active_ms'),
+                  target_capture_fps=1000/cfg['period'] if mode in (8,10,15) else None,
+                  quality=cfg['quality'], seconds=cfg['seconds'], mic=cfg['mic'], tx_dBm=cfg['tx']/4,
+                  target_sensor_fps=cfg.get('sensor',0)/1000 or None,
+                  target_send_fps=1000/cfg['period'] if mode in {7,8,9,10,12,14} else None,
+                  budget_kbps=cfg.get('kbps',0), sensor_fps=row.get('sensor_fps'),
+                  read_fps=row.get('read_fps'), receive_fps=row.get('receive_fps'),
+                  received=n, jpeg_bytes=row.get('received_bytes'), jpeg_bytes_mean=row.get('jpeg_bytes_mean'),
+                  jpeg_kbps=1000*row.get('jpeg_mbps',0), budget_skipped=dev.get('budget_skipped'),
+                  missed=dev.get('missed'), ack_ms=row.get('ack_ms'), issues='|'.join(issues))
+    if 'device' not in row:
+        result['issues'] = result['issues'] or 'missing_result'
+        return result
+    start, seconds = window(row)
+    if recording:
+        mean, steady, peak = recording.integrate(start, seconds)
+        energy = voltage*mean*seconds/1000
+    elif row.get('power', {}).get('mean_current_a') is not None:
+        p = row['power']
+        voltage = p['voltage_v']
+        mean, peak = 1000*p['mean_current_a'], 1000*p['peak_current_a']
+        steady = row.get('steady_power', {}).get('mean_current_a')
+        steady = None if steady is None else steady*1000
+        energy = p['energy_j']
+    else:
+        return result
+    result.update(voltage_V=voltage, full_mA=mean, peak_mA=peak, full_mW=mean*voltage,
+                  steady_mW=steady*voltage if mode not in WAKE and steady is not None else None,
+                  energy_J=energy, J_per_received=energy/n if n else None)
+    return result
+
+
+def cli():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('log', type=Path)
+    parser.add_argument('--ppk2', type=Path)
+    parser.add_argument('--voltage', type=float)
+    parser.add_argument('--output', type=Path)
+    args = parser.parse_args()
+    if args.ppk2 and (not args.voltage or not math.isfinite(args.voltage) or args.voltage <= 0):
+        parser.error('Provide actual --voltage with --ppk2')
+    rows = [json.loads(line) for line in args.log.read_text().splitlines() if line.strip()]
+    if not rows:
+        parser.error('Empty log')
+    if args.ppk2:
+        with zipfile.ZipFile(args.ppk2) as archive:
+            recording = Recording(archive)
+            try:
+                data = [metrics(r, recording, args.voltage) for r in rows]
+            finally:
+                recording.raw.close()
+    else:
+        data = [metrics(r, None, None) for r in rows]
+    path = args.output or args.log.with_suffix('.csv')
+    if path.suffix.lower() != '.csv':
+        parser.error('Output must be a .csv file')
+    with path.open('w', newline='', encoding='utf-8-sig') as out:
+        writer = csv.DictWriter(out, fieldnames=dict.fromkeys(k for row in data for k in row))
+        writer.writeheader()
+        writer.writerows(data)
+    print(f"{path}: {len(data)} rows, {sum(bool(r['issues']) for r in data)} flagged")
+
+
+if __name__ == '__main__':
+    cli()
