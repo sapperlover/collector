@@ -32,8 +32,14 @@ def parse_row(row):
             or batch < 1 or group < 1):
         return None
     link = LINK[row['mode']]
-    key = row['size'], fps, link, quality, volts, mic, batch, group
+    history = tuple(int(row.get(k) or default) for k, default in
+                    (('stride', 1), ('cache_kib', 0), ('replay', 0), ('exposure', 0)))
+    key = row['size'], fps, link, quality, volts, mic, batch, group, history
     target = max(1, math.floor(seconds * fps + 1e-9))
+    if history[0] > 1:
+        target = math.ceil(seconds * float(row['target_capture_fps']) - 1e-9) // history[0]
+    if history[2]:
+        target += target // history[2] * (history[0] - 1)
     if count < target and 'below_send_target' not in issues:
         issues.append('below_send_target')
     late = int(row.get('late_frames') or 0)
@@ -55,6 +61,9 @@ def parse_row(row):
                 f" active={active} batch={batch} group={group}")
     settings += (f" tx={row.get('tx_dBm') or '-'}" if link == 'WiFi'
                  else f" interval={row.get('ble_actual_ms') or '-'}")
+    if history != (1, 0, 0, 0) or row.get('waitlow') == '1':
+        settings += (f" stride={history[0]} cacheKiB={history[1]} replay={history[2]}"
+                     f" exposure={history[3]} waitlow={row.get('waitlow') or '0'}")
     cells = [row['size'], f'{fps:g}', link, str(quality), str(volts), str(mic),
              'UNMET' if issues else 'OK', row['case'], f'{count}/{target}',
              f'{kb:.2f}' if kb else '-', f'{mw:.2f}', f'{mw*seconds/count:.2f}',

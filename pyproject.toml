@@ -23,6 +23,7 @@ esp32-dispider = "esp32_collector.dispider_adapter:main"
 esp32-proassist = "esp32_collector.proassist_adapter:main"
 esp32-openglass = "esp32_collector.openglass_adapter:main"
 esp32-window = "esp32_collector.window_adapter:main"
+esp32-egostream = "esp32_collector.egostream_adapter:main"
 esp32-eval = "esp32_collector.evaluation:main"
 
 [tool.setuptools.packages.find]

@@ -72,6 +72,35 @@ bool cameraStandby(bool standby) {
          s->get_reg(s, 0x3008, 0x40) == bit;
 }
 
+// Modes 1..3 use identical pre-roll outside the measurement gate. Freeze
+// the sensor's own AGC value to avoid rounding it to whole gain steps.
+bool prepareExposure(int mode, int &hts, int &vts, int &lines, int &gain16) {
+  sensor_t *s = esp_camera_sensor_get();
+  if (!s || s->id.PID != OV3660_PID) return false;
+  if (mode) {
+    for (int i = 0; i < 10; ++i) {
+      camera_fb_t *fb = esp_camera_fb_get();
+      if (!fb) return false;
+      esp_camera_fb_return(fb);
+    }
+  }
+  if (mode >= 2 && s->set_reg(s, 0x3503, 3, 3)) return false;
+  if (s->get_reg(s, 0x3503, 3) != (mode >= 2 ? 3 : 0)) return false;
+  hts = s->get_reg(s, 0x380c, 0x0fff);
+  vts = s->get_reg(s, 0x380e, 0xffff);
+  int exposure = s->get_reg(s, 0x3500, 0x0fffff);
+  gain16 = s->get_reg(s, 0x350a, 0x03ff);
+  if (hts <= 0 || vts <= 0 || exposure < 0 || gain16 < 0) return false;
+  lines = exposure >> 4;
+  if (mode >= 2 && (!lines || !gain16)) return false;
+  if (mode == 3) {
+    lines = min(vts, max(1, lines / 2));
+    if (s->set_aec_value(s, lines) ||
+        s->get_reg(s, 0x3500, 0x0fffff) != (lines << 4)) return false;
+  }
+  return true;
+}
+
 bool cameraOff(bool standby) {
   if (!running) return true;
   bool ok = cameraClock(true) && (!standby || cameraStandby(true));

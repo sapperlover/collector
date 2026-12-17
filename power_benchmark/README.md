@@ -21,6 +21,51 @@ pb run B7 B8 --fps 1 --seconds 60
 
 每次启动一组任务。最大省电 WiFi 预留 12 秒重新关联，其余常连 WiFi 传图组预留 5 秒准备，BLE 组预留 20 秒发现和订阅，其他组预留 3 秒，等待 START 后开始计时。END 之后会有退出和重新联网时间。期间设备暂停 HTTP 控制，Ctrl+C 只能停止电脑接收，板子仍会按下发的时长结束。默认 WiFi 图像由 ESP32 主动回连电脑，默认临时 TCP 端口，可用 `--port 18090` 固定接收端口。防火墙若拦截，请仅允许板子 IP 访问这个端口。BLE 组需要本机蓝牙已启用，Linux 使用 BlueZ。
 
+## 相机采集与 PSRAM 历史帧（revision 9）
+
+当前电脑热点板址为 `10.42.0.96`，使用 placement 时默认已指定。单独运行 pb 前设置 `export POWERBENCH_HOST=10.42.0.96`。确认 status 返回 revision 9、pm_available 和 active_available 为 true。仅用 PPK2 供电，沿用 5 V。固定光照、机位、天线和热点位置。锁曝光时画面不会自动跟随光照变化。
+
+每套可独立运行。先在 nRF Connect 开始录波，确认电流曲线在走。每套先做一次 4 fps 逐张上传定位，60 秒应收齐 240 张，此前约 130–135 mW。回车正式开始，r 重测定位，q 仅保留定位数据退出。正式第 1 组重复参考。以下时长包含一次定位，不含手动等待。结束后停止录波并保存 .ppk2。加 `--dry-run` 预览，加 `--start-case N` 从第 N 组续测并写入新目录。
+
+```bash
+.venv/bin/python -m power_benchmark.placement --suite camcombo
+.venv/bin/python -m power_benchmark.placement --suite camexp
+.venv/bin/python -m power_benchmark.placement --suite camcpu
+.venv/bin/python -m power_benchmark.placement --suite history
+```
+
+固定为 384×384 JPEG Q10，20 MHz XCLK，retain，帧间门控与自动轻睡，麦克风关，CPU 240/80 MHz（另有 160/80 对照）。B8 用电脑热点 TCP pull，MAX 8 ms，listen 5，11 dBm。B15 测量期间关闭 WiFi，结束后自行重连。所有组均匀拍摄，每组 60 秒。
+
+| 套件 | 组数及耗时 | 位置参考之后的顺序 |
+|---|---|---|
+| camcombo | 9 组，约 13 分钟 | 8 fps，原始每秒全传一批，锁定曝光和增益并在等帧时降频后全传一批，同样设置下缓存并传 1 fps，再加每 10 秒补帧。四项倒序重复 |
+| camexp | 17 组，约 20 分钟 | 4、8 fps 各做 B15 的 auto、warm、lock、short，再倒序重复 |
+| camcpu | 17 组，约 21 分钟 | 4、8 fps 各做 B15 的 240、160、240 等帧降至 80，再倒序重复。每档 fps 追加 B8 每秒全传一批的 240 和等帧降频对照，各一次 |
+| history | 25 组，约 33 分钟 | 4、8 fps 各做 B8 联网拍不传、仅缓存不传、无缓存传 1 fps、缓存传 1 fps、缓存传 1 fps 且每 10 秒补帧、无历史缓存每秒全传一批。六项倒序重复 |
+
+固定套件忽略自定义新控制。手工组合用 `run B8` 或 `run B15`。例如 8 fps 全采、每秒发一张、每 10 秒补上一周期漏传的 7 张，同时锁曝光和降频。
+
+```bash
+.venv/bin/python -m power_benchmark run B8 --host 10.42.0.96 --seconds 60 \
+  --size 384x384 --fps 8 --quality 10 --camera-off retain --idle-mhz 80 \
+  --gate-xclk --auto-sleep --wifi-ps max --wifi-active-ms 8 --tx-dbm 11 \
+  --wifi-pull --pipeline --queue-depth 8 --wait-low --exposure lock \
+  --cache-kib 1024 --send-every 8 --replay-every 10
+```
+
+- `--wait-low` 在取图等待期间保持 CPU_MAX 锁以禁止轻睡，通过 PM 配置将全芯片上限暂时降为 80 MHz，取图后恢复。low_starts 和 low_ends 分别记录等待前后读到 80 MHz 的次数。两者均应等于 captured。切换成本计入整板功耗。
+- `--exposure auto` 沿用原始启动。warm 在测量前预拍 10 张。lock 再锁定此时曝光与增益，short 进一步把曝光行数减半，可能使图像变暗。三组读取 HTS/VTS、曝光行数 lines 和增益 gain16（除以 16），auto 未读取时填零。预热能耗在窗口外。联网新套件接收端只记录平均灰度 mean_luma（0–255），可检查亮度偏移，不能替代画质评估。
+- `--cache-kib` 为 0 或 128–4096。历史缓存与发送队列独立，正式组用 1 MiB 循环写入全部 JPEG，每张外加 8 字节，满后按整帧淘汰，重启清空。cache_us_frame 统计每张写入调用耗时，history_span_s 用保留帧数估计首末帧跨度。capture_bytes_mean 统计全采样，jpeg_bytes_mean 仅统计上传。
+- `--send-every N` 传序号 N、2N、3N 等。可选 `--replay-every K` 在第 K、2K 等次先传当前图，再从缓存取上一周期中略过的 N−1 张。例：8 fps 第 10 秒传 #80 再传 #65–71，#72 已在上一秒发送。历史帧序号最高位置 1，电脑独立检查原序号和 JPEG。固定定时模拟回溯，无实时云端请求。60 秒内 4/8 fps 分别期望 60 张实时加 18/42 张历史。cache_miss、queue_drops、missed、late_frames 和 issues 均需检查。
+
+完成后用对应的正式日志和录波生成 CSV。例中的 RUN 和 REC 替换为实际路径。
+
+```bash
+.venv/bin/python -m power_benchmark.report "$RUN/formal/all.jsonl" --ppk2 "$REC" --voltage 5
+```
+
+用 full_mW 做整段比较，另看 center40_mW（第 10–50 秒，覆盖四个 10 秒补帧周期）判断首尾影响。出现 late_frames 需单独列出，收齐与按时送达分开判断。wait_ms_mean 为等帧耗时，dma_ms_mean 从驱动的帧时间戳到取图返回，两者有重叠。long_wait_phase1/2/3 按帧号 1、2、3 循环分组，统计等待至少 40 ms 的次数。history 同 fps 组内分别差分仅缓存与拍不传、缓存传 1 fps 与无缓存传 1 fps、补帧与缓存传 1 fps。最后一项乘 10 秒可估算每次补帧的增量 mJ。
+
 ## 第六轮无线活跃时间、批传和集中采集（revision 8）
 
 用上面的 `pb` 函数。确认 `pb status` 中 revision ≥ 8、pm_available 和 active_available 均为 true、ota 为 false。固定机位、光照、场景和热点位置，保持蓝牙开启。先用第 15 组检查当前热点，确认收齐 40 帧且 issues 为空。若出现丢帧或晚到，先检查手机热点和电脑的网络状态，保留异常日志。
@@ -358,3 +403,82 @@ bash firmware/usb.sh verify    # 只检查备份
 bash firmware/usb.sh restore   # USB 恢复原固件
 bash firmware/usb.sh install   # USB 重新装实验固件
 ```
+
+## 电脑热点位置检查与 13 组 WiFi 复测
+
+适用于本机 Linux 热点 wlp0s20f3 和已连接的 R8 PM 固件。先在 PPK2 开始录制，检查和正式组可以共用一次录制。
+
+```bash
+cd /home/lc/esp32sense/collector
+.venv/bin/python -m power_benchmark.placement
+```
+
+先测 60 秒标配。观察 5 V 下的 PPK2 平均电流，之前约 41 mA，收齐 240 张，轻睡约 56%，热点接收速率中位数约 58.5–65 Mbps。这些是历史参考，场景和 JPEG 大小也会影响结果。试跑结束后，输入 r 再回车可以重复检查，q 再回车只保存检查，直接回车自动进行正式组。正式测量约 15 分钟，尽量保持场景、机位、天线、接线和热点距离不变。跑完再停止和保存 PPK2。终端不读取 PPK2，热点速率统计来自相邻采样间接收字节增加至少 1000 B 的快照。
+
+每组 60 秒，B8 384×384 Q10，逐帧采集，4 槽队列，CPU 240/80 MHz，麦克风关，retain 和帧间停 XCLK。每对先 4 fps 后 1 fps。#1/2 标配为 11 dBm、MIN、默认活跃时间、自动轻睡、逐帧发送。#3/4 改用 8 ms，#5/6 在 8 ms 下改为 MAX 监听间隔 5，#7/8 为 MIN 8 ms 两张一批，#9/10 为标配改 19.5 dBm，#11/12 为 MIN 8 ms 关自动轻睡，#13 重复 #1。
+
+输出在 power-results/placement-日期-时间/ 下。check-01 等为位置检查，formal 为正式数据，各自包含 all.jsonl 和 ap.csv。附加 --dry-run 仅列配置，--start-case N 跳过检查并从正式第 N 组起在新目录续测。需要换硬件或地址时显式传 --host、--interface 和 --mac。中断后先等板子结束当前测量并回到待命。
+
+### 均匀拍摄后合批上传
+
+沿用 R8 PM 固件和电脑热点，固定机位、光照和天线。开始 PPK2 录制，再执行下面的命令。位置检查为 4 fps 逐帧上传，5 V 下参考约 26 mA。回车进入正式组，r 重测位置，q 结束。正式 18 组各 60 秒，含重连约 22–24 分钟。可加 `--dry-run` 查看计划或 `--start-case N` 续测。
+
+```bash
+.venv/bin/python -m power_benchmark.placement --suite batch
+```
+
+384×384 Q10，MAX 监听 5，最短活跃时间请求 8 ms，11 dBm，自动轻睡，帧间关 XCLK。按固定周期逐张拍摄，全部 JPEG 保留到凑满一批，依次写入同一 TCP 连接。每张有独立帧头。bursts 统计应用层释放批次，实际射频唤醒次数可能不同。
+
+|组号|fps|队列槽数|按测试顺序的每批张数|
+|---|---:|---:|---|
+|1–6|4|4|1、2、4、4、2、1|
+|7–14|8|8|1、2、4、8、8、4、2、1|
+|15–18|1|4|1、2、2、1|
+
+完整保存 PPK2 后，替换目录名、录波名和实际供电电压。
+
+```bash
+.venv/bin/python -m power_benchmark.report power-results/batch-日期-时间/formal/all.jsonl \
+  --ppk2 "$HOME/.config/nrfconnect/pc-nrfconnect-ppk/录波名.ppk2" --voltage 5
+```
+
+同一帧率内对照首尾逐帧组，比较 full_mW、sleep_pct、jpeg_bytes_mean 及热点速率。检查采集、接收和解码数均为 60 × fps，异常、丢帧或晚到组单列，避免把少发和窗口截断算作节能。每批 N 张的额外排队时间平均为 (N−1)/(2 × fps) 秒，最早一张为 (N−1)/fps 秒，未计实际传输时间。max_gap_ms 表示接收间隔。
+
+### 自动轻睡下的帧率、JPEG 字节数与链路差分
+
+使用 R8 PM 固件，沿用 placement 第 5 组，全部单帧采集、单帧上传。B8 采用 MAX、监听间隔 5、最短活跃时间请求值 8 ms、上限 11 dBm、TCP pull、队列 4。B15 关闭无线。两者均用 384×384 JPEG、相机 retain、XCLK 20 MHz 帧间关闭、CPU 240/80 MHz、麦克风关闭。
+
+1. 固定取景、光照、供电线与天线，先启动 PPK2 录制。在项目根目录执行下面第一条命令。位置检查持续 60 秒，4 fps Q10 参考值约 129 mW，5 V 时约 26 mA。回车进入正式测试。每次正式测试结束后单独保存录波。
+2. 可选的第二条命令用于比较另一种链路。保持镜头、内容和供电不变，改变热点与天线的相对位置或遮挡，等稳定后再启动新录制和测试。每种位置单独跑一次。预检看到接收速率和原来差不多时，可调整后用 r 重测。不要在正式组内移动。不要用限应用吞吐量来代替链路速率变化。
+
+```bash
+.venv/bin/python -m power_benchmark.placement --suite scaling
+.venv/bin/python -m power_benchmark.placement --suite linkscale
+```
+
+两条命令均可加 `--dry-run` 查看计划，或 `--start-case N` 在新目录从第 N 组恢复，跳过位置检查。主实验 30 组，预计约 37–40 分钟，短实验 6 组约 8 分钟，另计预检和手动等待。自动重连会占用组间时间。
+
+- 主实验首尾及中间重复 4 fps Q10。第 2、3 组仅开头采一张，之后维持离线或联网不传。固件的 standby 模式不支持相同的自动轻睡，故这两组设周期 1000 秒，只积分第 5 至 55 秒，作为相同电源管理下的空闲参考。
+- Q10 下按 1、4、0.5、2、5、8 fps 测离线拍摄 A、联网拍摄不传 B、逐帧上传 C。Q25、Q6 在 1 和 4 fps 分别测 B 和 C。Q 改变压缩程度，分析采用实际接收的十进制 kB/张。高帧率若无法按期完成，保留异常记录用于判断上限。
+- 短实验只做链路复测。4 fps Q10 有拍不传对照，Q25、Q6 及 1 fps Q10 仅测整板功耗。对照只在同轮内匹配。
+
+分析命令中替换实验目录与录波名。只有主实验时省略第二个 `--run`，多组链路可追加。电压按实际 PPK2 设置填写。
+
+```bash
+REC="$HOME/.config/nrfconnect/pc-nrfconnect-ppk"
+.venv/bin/python -m power_benchmark.scaling --voltage 5 \
+  --run power-results/scaling-日期-时间 "$REC/主实验.ppk2" \
+  --run power-results/linkscale-日期-时间 "$REC/链路复测.ppk2"
+```
+
+默认写入第一个目录的 analysis 子目录，可用 `--output` 指定其他目录。只读正式组，剔除有 issues、缺帧或晚到的记录，重复点取有效组中位数。若缺匹配组，相应分项留空。重复组差异较大时先检查机位和链路。
+
+|文件|用途|
+|---|---|
+|cases.csv|每组完整窗口和去首尾各 1 秒的功率、睡眠、接收速率、RSSI、异常。空闲参考用 power_mW，其他行 power_mW 等于 full_mW。|
+|components.csv|离线空闲 D、采集 A−D、保连 B−A、上传 C−B 及各自占 C 的比例。wifi_idle_mW 为联网空闲总功耗，可用 idle_link_delta_mW 与 B−A 比较。保留负差。|
+|linearity.csv|仅用 Q10 的 1、4 fps 估算 P = 截距 + 斜率 × fps。anchor=0 的行是独立验证点，误差按实测减预测。斜率为多拍一张的增量 mJ，与整板平均 mJ/张不同。|
+|size.csv|同一帧率下用三档 Q 的 (C−B)/fps 对 kB/张做线性拟合。给出 mJ/kB 和最大残差。三档只能作局部估算，结合速率和图像大小跨度判断。|
+|links.csv|多轮对同 fps、Q 的总功耗做差，列出 kB/张变化与电脑收图活跃时的接收速率中位数。单轮或无匹配时为空。|
+
+保连和上传差分包含协议处理及睡眠机会变化。电脑每约 20 ms 读一次 AP 统计，取接收字节数增长至少 1000 B 的快照。rx_Mbps 是这些快照的链路速率中位数，payload_kbps 是 JPEG 应用吞吐量。遮挡还可能改变重传、等待和速率选择。不要仅据一个速率中位数拟合通用的每 Mbps 节能系数。

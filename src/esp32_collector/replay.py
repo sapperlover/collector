@@ -438,6 +438,7 @@ async def replay_samples(
     jpeg_quality: int | None = None, crop_video_side: int | None = None,
     timed_prompts: tuple[tuple[float, str], ...] = (),
     prompts_after_frames: bool = False,
+    paced: bool = True,
 ) -> AsyncIterator[ReplaySample]:
     loop = asyncio.get_running_loop()
     start_ns = round(start_s * NS)
@@ -456,10 +457,11 @@ async def replay_samples(
     with ThreadPoolExecutor(max_workers=1) as decoder:
         try:
             while (sample := await loop.run_in_executor(decoder, next, source, None)) is not None:
-                if origin_ns is None:
-                    origin_ns = monotonic_ns()
-                delay_ns = origin_ns + sample.send_at_ns - monotonic_ns()
-                await asyncio.sleep(max(0, delay_ns / NS))
+                if paced:
+                    if origin_ns is None:
+                        origin_ns = monotonic_ns()
+                    delay_ns = origin_ns + sample.send_at_ns - monotonic_ns()
+                    await asyncio.sleep(max(0, delay_ns / NS))
                 yield sample
         finally:
             await loop.run_in_executor(decoder, source.close)

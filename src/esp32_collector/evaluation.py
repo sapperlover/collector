@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import aiohttp
 
+from .egostream_adapter import MODE as EGOSTREAM_MODE, PIPELINE_ID as EGOSTREAM_PIPELINE_ID
 from .evaluation_data import DATASETS, EvaluationCase, PROASSIST_FPS, group_ovo_by_video, load_cases
 from .evaluation_view import EvaluationView
 from .events import MAX_EVENT_BYTES, ReturnEvents
@@ -25,11 +26,12 @@ from .replay import NS, add_video_arguments, checkpoint_samples, replay_samples,
 from .window_adapter import PIPELINE_ID as WINDOW_PIPELINE_ID, WINDOW_MODE
 
 
-PIPELINES = ("dispider", "proassist", "openglass", WINDOW_PIPELINE_ID, PROACTIVE_PIPELINE_ID)
+PIPELINES = ("dispider", "proassist", "openglass", WINDOW_PIPELINE_ID, PROACTIVE_PIPELINE_ID, EGOSTREAM_PIPELINE_ID)
+STREAM_MODE = "stream"
 CHECKPOINT_MODE = "checkpoint"
 LAST_FRAME_MODE = "last-frame"
 UNIFORM_MODE = "uniform"
-REPLAY_MODES = ("realtime", CHECKPOINT_MODE, LAST_FRAME_MODE, UNIFORM_MODE)
+REPLAY_MODES = ("realtime", STREAM_MODE, CHECKPOINT_MODE, LAST_FRAME_MODE, UNIFORM_MODE)
 
 
 def case_metadata(case: EvaluationCase) -> dict:
@@ -135,7 +137,10 @@ async def run_case(
                     receiver = asyncio.create_task(receive(socket))
                     try:
                         window = pipeline == WINDOW_PIPELINE_ID
-                        if case.prompt and not window:
+                        egostream = pipeline == EGOSTREAM_PIPELINE_ID
+                        post_frame_query = window or egostream
+                        unpaced_stream = replay_settings.get("replay_mode") == STREAM_MODE
+                        if case.prompt and not post_frame_query:
                             await send_prompt(socket, case.start_s, case.prompt)
                         options = replay_settings.copy()
                         options.pop("replay_mode", None)
@@ -168,15 +173,15 @@ async def run_case(
                                     prompts = (prompts[0], (first_time, case.knowledge), *prompts[1:])
                                 else:
                                     prompts = ((case.start_s, case.knowledge),)
-                            if window and case.prompt and case.stop_s is not None:
+                            if post_frame_query and case.prompt and case.stop_s is not None:
                                 prompts = (*prompts, (case.stop_s, case.prompt))
                             if prompts:
                                 options["timed_prompts"] = prompts
-                                if window:
+                                if post_frame_query:
                                     options["prompts_after_frames"] = True
                             samples = replay_samples(
                                 case.media, include_audio=pipeline == "openglass", max_frame_bytes=4 * 1024 * 1024,
-                                start_s=case.start_s, stop_s=case.stop_s, **options,
+                                start_s=case.start_s, stop_s=case.stop_s, paced=not unpaced_stream, **options,
                             )
                         async with aclosing(samples):
                             async for sample in samples:
@@ -200,9 +205,10 @@ async def run_case(
                             raise ValueError("Replay produced no video frames")
                         if checkpoint_window is not None:
                             await send_prompt(socket, case.stop_s, case.prompt)
-                        elif window and case.prompt and case.stop_s is None:
+                        elif post_frame_query and case.prompt and case.stop_s is None:
                             await send_prompt(socket, frame_times[-1] / NS, case.prompt)
-                        if pipeline in ("dispider", "proassist", WINDOW_PIPELINE_ID, PROACTIVE_PIPELINE_ID):
+                        if pipeline in ("dispider", "proassist", WINDOW_PIPELINE_ID, PROACTIVE_PIPELINE_ID,
+                                        EGOSTREAM_PIPELINE_ID):
                             await socket.send_str(encode_stream_end(stream_id))
                             sent_end = True
                         with suppress(asyncio.TimeoutError):
@@ -266,7 +272,12 @@ async def run_case(
             "adapter_frames_dropped": adapter_counts.get("frames_dropped"),
             "adapter_max_queue_depth": adapter_counts.get("max_queue_depth"),
             "adapter_frames_processed": adapter_counts.get("frames_processed"),
-            **({"adapter_frames_sampled": adapter_counts.get("frames_sampled")} if pipeline == WINDOW_PIPELINE_ID else {}),
+            **({"adapter_frames_sampled": adapter_counts.get("frames_sampled")}
+               if pipeline in (WINDOW_PIPELINE_ID, EGOSTREAM_PIPELINE_ID) else {}),
+            **({"adapter_frames_ingested": adapter_counts.get("frames_ingested"),
+                "adapter_cache_tokens": adapter_counts.get("cache_tokens"),
+                "adapter_offloaded_tokens": adapter_counts.get("offloaded_tokens")}
+               if pipeline == EGOSTREAM_PIPELINE_ID else {}),
             "adapter_windows": adapter_counts.get("windows"),
             "adapter_stream_ms": adapter_counts.get("adapter_stream_ms"),
             "events_dropped": events.ingest_dropped + events.subscriber_dropped, "invalid_events": events.invalid,
@@ -374,7 +385,8 @@ async def check_adapter(client, publish_url, completed_modes, completed_settings
     url = urlsplit(publish_url)
     health_url = url._replace(scheme="https" if url.scheme == "wss" else "http",
                               path=url.path.rsplit("/", 1)[0] + "/health",
-                              query=url.query if required_mode == WINDOW_MODE else "", fragment="").geturl()
+                              query=url.query if required_mode in (WINDOW_MODE, EGOSTREAM_MODE) else "",
+                              fragment="").geturl()
     try:
         async with client.get(health_url, timeout=aiohttp.ClientTimeout(total=10), raise_for_status=True) as response:
             health = await response.json()
@@ -407,13 +419,19 @@ async def run(args):
         replay_options["proassist_knowledge"] = True
     window = args.pipeline == WINDOW_PIPELINE_ID
     proactive = args.pipeline == PROACTIVE_PIPELINE_ID
+    egostream = args.pipeline == EGOSTREAM_PIPELINE_ID
     replay_mode = getattr(args, "replay_mode", "realtime")
-    checkpoint = replay_mode != "realtime"
+    stream_unpaced = replay_mode == STREAM_MODE
+    checkpoint = replay_mode not in ("realtime", STREAM_MODE)
     last_frame = replay_mode == LAST_FRAME_MODE
     uniform = replay_mode == UNIFORM_MODE
+    if stream_unpaced:
+        if not (egostream or window):
+            raise ValueError("--replay-mode stream requires --pipeline egostream or --pipeline window")
+        replay_options["replay_mode"] = STREAM_MODE
     if getattr(args, "group_by_video", False):
-        if cases[0].dataset != "ovo-bench" or not window or checkpoint:
-            raise ValueError("--group-by-video requires OVO-Bench, --pipeline window and --replay-mode realtime")
+        if cases[0].dataset != "ovo-bench" or not (window or egostream) or checkpoint:
+            raise ValueError("--group-by-video requires OVO-Bench, --pipeline window/egostream and realtime/stream replay")
         cases = list(group_ovo_by_video(cases))
         replay_options["group_by_video"] = True
     crop_side = getattr(args, "crop_video_side", None)
@@ -478,9 +496,10 @@ async def run(args):
         client = await stack.enter_async_context(aiohttp.ClientSession(timeout=timeout))
         require_full = args.pipeline == "proassist" and cases[0].dataset == "proassist" and cases[0].split is not None
         checkpoint_window = None
-        if completed_modes or require_full or window or proactive:
+        if completed_modes or require_full or window or proactive or egostream:
             minimum_fps = args.replay_fps if require_full and cases[0].media_timeline == SOURCE_TIMELINE else None
-            required_mode = WINDOW_MODE if window else PROACTIVE_MODE if proactive else None
+            required_mode = (WINDOW_MODE if window else PROACTIVE_MODE if proactive
+                             else EGOSTREAM_MODE if egostream else None)
             health = await check_adapter(client, publish_url, completed_modes, completed_settings,
                                          require_full=require_full, minimum_fps=minimum_fps,
                                          required_mode=required_mode)
@@ -619,10 +638,10 @@ def main() -> None:
                 raise ValueError("--settle-seconds must be finite and nonnegative")
             if args.view_port is not None and not 0 <= args.view_port <= 65535:
                 raise ValueError("--view-port must be between 0 and 65535")
-            if args.pipeline == WINDOW_PIPELINE_ID and args.dataset == "proassist":
+            if args.pipeline in (WINDOW_PIPELINE_ID, EGOSTREAM_PIPELINE_ID) and args.dataset == "proassist":
                 raise ValueError("The ProAssist benchmark requires proactive replies")
-            if args.dataset == "egoschema" and args.pipeline != WINDOW_PIPELINE_ID:
-                raise ValueError("EgoSchema evaluation requires --pipeline window")
+            if args.dataset == "egoschema" and args.pipeline not in (WINDOW_PIPELINE_ID, EGOSTREAM_PIPELINE_ID):
+                raise ValueError("EgoSchema evaluation requires --pipeline window or --pipeline egostream")
             if args.window_frames is not None or args.window_fps is not None:
                 if args.pipeline != WINDOW_PIPELINE_ID:
                     raise ValueError("--window-frames and --window-fps require --pipeline window")

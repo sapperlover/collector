@@ -13,14 +13,20 @@ DIMENSIONS = ((320, 240), (640, 480), (128, 128), (384, 384))
 PS = ('off', 'min', 'max', 'burst')
 WORK = ('full', 'standby', 'connected')
 PAYLOAD = ('jpeg', 'gray', 'flow', 'dummy512', 'dummy1024')
+EXPOSURES = ('auto', 'warm', 'lock', 'short')
+R9_DEFAULTS = dict(wait_low=False, exposure='auto', cache_kib=0, send_every=1, replay_every=0)
+CAMERA_SUITES = ('camcpu', 'camexp', 'history', 'camcombo')
 SUITES = ('simple', 'p0', 'p1', 'links', 'grid', 'eco', 'tune', 'tune-core',
-          'breakdown', 'flow', 'optimize', 'sleep', 'radio', 'clustered')
+          'breakdown', 'flow', 'optimize', 'sleep', 'radio', 'clustered', 'placement',
+          'scaling', 'linkscale', 'batch', *CAMERA_SUITES)
 
 
 def config(args, label, **overrides):
     mode = int(label[1:])
     def option(key):
         return overrides.get(key, getattr(args, key))
+    def extra(key, default):
+        return overrides.get(key, getattr(args, key, default))
     fps, sensor = option('fps'), option('sensor_fps')
     cpu, idle = option('cpu_mhz'), option('idle_mhz')
     idle = cpu if idle is None else idle
@@ -113,13 +119,64 @@ def config(args, label, **overrides):
         raise ValueError('At least two frames are needed for a motion pair')
     if pm and (work == 1 or cpu <= idle or args.mic or not gate or (mode == 8 and not ps)):
         raise ValueError('Auto sleep needs XCLK gating, lower idle clock, mic off and WiFi PS for B8')
-    return dict(mode=mode, seconds=args.seconds, period=period, mic=int(args.mic),
-                work=work, payload=payload, depth=depth, gate=int(gate), pm=int(pm),
-                ps=ps, listen=listen or 0, gap=gap, interval=interval, pipe=int(pipe), phy=phy, pull=int(pull),
-                xclk=xclk, pll=pll, tx=int(option('tx_dbm') * 4),
-                vga=SIZES.index(size), quality=quality, threshold=args.threshold,
-                cpu=cpu, idle=idle, off=off, sensor=round(sensor*1000), kbps=kbps,
-                active=active, batch=batch, group=group)
+    wait_low = extra('wait_low', False)
+    exposure_value = extra('exposure', 'auto')
+    cache_kib = extra('cache_kib', 0)
+    send_every = extra('send_every', 1)
+    replay_every = extra('replay_every', 0)
+    if not isinstance(wait_low, (bool, int)) or wait_low not in (0, 1, False, True):
+        raise ValueError('--wait-low requires a boolean')
+    if isinstance(exposure_value, str):
+        if exposure_value not in EXPOSURES:
+            raise ValueError(f'--exposure requires one of {EXPOSURES}')
+        exposure = EXPOSURES.index(exposure_value)
+    elif (isinstance(exposure_value, int) and not isinstance(exposure_value, bool)
+          and 0 <= exposure_value < len(EXPOSURES)):
+        exposure = exposure_value
+    else:
+        raise ValueError(f'--exposure requires one of {EXPOSURES}')
+    if (not isinstance(cache_kib, int) or isinstance(cache_kib, bool)
+            or (cache_kib != 0 and not 128 <= cache_kib <= 4096)):
+        raise ValueError('--cache-kib requires 0 or 128..4096')
+    if (not isinstance(send_every, int) or isinstance(send_every, bool)
+            or not 1 <= send_every <= 16):
+        raise ValueError('--send-every requires 1..16')
+    if (not isinstance(replay_every, int) or isinstance(replay_every, bool)
+            or (replay_every != 0 and not 2 <= replay_every <= 60)):
+        raise ValueError('--replay-every requires 0 or 2..60')
+    waitlow = int(bool(wait_low))
+    if waitlow or exposure or cache_kib or send_every != 1 or replay_every:
+        if (mode not in (8, 15) or off != 3 or payload != 0 or work == 1
+                or group != 1 or kbps):
+            raise ValueError(
+                'New camera/history controls require B8/B15 retain JPEG, non-standby work, group=1 and no bitrate cap')
+    if waitlow and (not pm or idle != 80):
+        raise ValueError('--wait-low requires --auto-sleep and --idle-mhz 80')
+    if send_every > 1 and (mode != 8 or work != 0 or not pipe or batch != 1
+                           or args.seconds * 1000 < period * send_every):
+        raise ValueError(
+            '--send-every > 1 requires B8 full pipeline with batch=1 and seconds*1000 >= period*stride')
+    if replay_every and (cache_kib == 0 or send_every <= 1 or depth < send_every):
+        raise ValueError(
+            '--replay-every requires --cache-kib > 0, --send-every > 1 and --queue-depth >= --send-every')
+    result = dict(mode=mode, seconds=args.seconds, period=period, mic=int(args.mic),
+                  work=work, payload=payload, depth=depth, gate=int(gate), pm=int(pm),
+                  ps=ps, listen=listen or 0, gap=gap, interval=interval, pipe=int(pipe), phy=phy, pull=int(pull),
+                  xclk=xclk, pll=pll, tx=int(option('tx_dbm') * 4),
+                  vga=SIZES.index(size), quality=quality, threshold=args.threshold,
+                  cpu=cpu, idle=idle, off=off, sensor=round(sensor*1000), kbps=kbps,
+                  active=active, batch=batch, group=group)
+    if waitlow:
+        result['waitlow'] = waitlow
+    if exposure:
+        result['exposure'] = int(exposure)
+    if cache_kib:
+        result['cache'] = int(cache_kib)
+    if send_every != 1:
+        result['stride'] = int(send_every)
+    if replay_every:
+        result['replay'] = int(replay_every)
+    return result
 
 
 def grid_values(raw, cast):
@@ -133,9 +190,12 @@ def suite(args, name):
     """Fixed matched pairs plus a separately requested Cartesian sweep."""
     rows = []
     def add(mode, **changes):
+        if name != 'grid':
+            changes = R9_DEFAULTS | changes
         rows.append(config(args, f'B{mode}', **changes))
 
-    if name in ('breakdown', 'optimize', 'flow', 'sleep', 'radio', 'clustered'):
+    if name in ('breakdown', 'optimize', 'flow', 'sleep', 'radio', 'clustered', 'placement',
+                'scaling', 'linkscale', 'batch', *CAMERA_SUITES):
         if args.mic:
             raise ValueError('Fixed measurement suites require mic off')
 
@@ -178,6 +238,90 @@ def suite(args, name):
             for size in ('128x128', 'qvga', 'vga'):
                 for depth in (4, 12):
                     case(8, 4, size=size, queue_depth=depth)
+        elif name == 'placement':
+            # Same as the 11 dBm reference in the peer A/B/A runs.
+            for variant in ({}, dict(wifi_active_ms=8),
+                            dict(wifi_active_ms=8, wifi_ps='max', listen_interval=5),
+                            dict(wifi_active_ms=8, batch_frames=2),
+                            dict(tx_dbm=19.5), dict(wifi_active_ms=8, auto_sleep=False)):
+                for fps in (4, 1):
+                    case(8, fps, **(dict(tx_dbm=11, gate_xclk=True, auto_sleep=True) | variant))
+            rows.append(rows[0].copy())
+        elif name in ('scaling', 'linkscale', 'batch', *CAMERA_SUITES):
+            reference = dict(tx_dbm=11, gate_xclk=True, auto_sleep=True,
+                             wifi_active_ms=8, wifi_ps='max', listen_interval=5)
+
+            def b8(fps, **overrides):
+                case(8, fps, **(reference | overrides))
+
+            def b15(fps, **overrides):
+                case(15, fps, **(dict(tx_dbm=11, gate_xclk=True, auto_sleep=True,
+                                      wifi_ps='off', wifi_active_ms=0, listen_interval=None,
+                                      pipeline=False, work='full') | overrides))
+
+            if name == 'batch':
+                # Hold queue capacity fixed within each fps block. Mirror the
+                # order so a linear drift affects all batch sizes equally.
+                for fps, sizes in ((4, (1, 2, 4)), (8, (1, 2, 4, 8)), (1, (1, 2))):
+                    for batch in sizes + sizes[::-1]:
+                        b8(fps, queue_depth=max(4, fps), batch_frames=batch)
+            elif name == 'scaling':
+                b8(4)
+                b15(0.001)
+                b8(0.001, work='connected')
+                for fps in (1, 4, 0.5, 2, 5, 8):
+                    b15(fps)
+                    b8(fps, work='connected')
+                    b8(fps)
+                for quality in (25, 6):
+                    for fps in (4, 1):
+                        b8(fps, quality=quality, work='connected')
+                        b8(fps, quality=quality)
+                rows.append(rows[0].copy())
+            elif name == 'camcpu':
+                b8(4)
+                for fps in (4, 8):
+                    for cpu, wait_low in ((240, False), (160, False),
+                                          (240, True), (240, True),
+                                          (160, False), (240, False)):
+                        b15(fps, cpu_mhz=cpu, wait_low=wait_low)
+                    for wait_low in (False, True):
+                        b8(fps, cpu_mhz=240, wait_low=wait_low,
+                           queue_depth=max(4, fps), batch_frames=fps)
+            elif name == 'camexp':
+                b8(4)
+                for fps in (4, 8):
+                    for exposure in ('auto', 'warm', 'lock', 'short',
+                                     'short', 'lock', 'warm', 'auto'):
+                        b15(fps, exposure=exposure)
+            elif name == 'camcombo':
+                b8(4)
+                tuned = dict(wait_low=True, exposure='lock')
+                variants = [dict(batch_frames=8), dict(tuned, batch_frames=8),
+                            dict(tuned, cache_kib=1024, send_every=8),
+                            dict(tuned, cache_kib=1024, send_every=8, replay_every=10)]
+                for variant in variants + variants[::-1]:
+                    b8(8, queue_depth=8, **variant)
+            elif name == 'history':
+                b8(4)
+                for fps in (4, 8):
+                    variants = [
+                        dict(work='connected'),
+                        dict(work='connected', cache_kib=1024),
+                        dict(work='full', send_every=fps),
+                        dict(work='full', send_every=fps, cache_kib=1024),
+                        dict(work='full', send_every=fps, cache_kib=1024, replay_every=10),
+                        dict(work='full', batch_frames=fps),
+                    ]
+                    for variant in variants + variants[::-1]:
+                        b8(fps, queue_depth=fps, **variant)
+            else:
+                b8(4)
+                b8(4, work='connected')
+                b8(4, quality=25)
+                b8(4, quality=6)
+                b8(1)
+                rows.append(rows[0].copy())
         elif name == 'radio':
             for fps in (1, 4):
                 def radio_case(mode, **changes):

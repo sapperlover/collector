@@ -42,7 +42,7 @@ class Recording:
         if lo < self.pos or hi > self.n:
             raise ValueError('Non-monotonic or uncovered interval. Check JSONL and PPK2 timestamps.')
         # Sequential decompression, bounded memory even for hour-long recordings.
-        total = center = 0.0
+        total = center = middle = 0.0
         peak = -math.inf
         while self.pos < hi:
             stop = min(hi, self.pos + 500_000)
@@ -60,7 +60,12 @@ class Recording:
                 left, right = max(begin, lo+self.rate), min(stop, hi-self.rate)
                 if left < right:
                     center += a[left-self.pos:right-self.pos].sum(dtype='f8')
+                if seconds == 60:
+                    left, right = max(begin, lo+10*self.rate), min(stop, hi-10*self.rate)
+                    if left < right:
+                        middle += a[left-self.pos:right-self.pos].sum(dtype='f8')
             self.pos = stop
+        self.middle40_mA = middle/(40*self.rate)/1000 if seconds == 60 else None
         return total/(hi-lo)/1000, center/(hi-lo-2*self.rate)/1000, peak/1000
 
 
@@ -118,12 +123,33 @@ def metrics(row, recording, voltage):
                   received=n, jpeg_bytes=None if payload else row.get('received_bytes'), jpeg_bytes_mean=row.get('jpeg_bytes_mean'),
                   jpeg_kbps=None if payload else 1000*row.get('jpeg_mbps',0), budget_skipped=dev.get('budget_skipped'),
                   missed=dev.get('missed'), ack_ms=row.get('ack_ms'), issues='|'.join(issues))
+    stride = cfg.get('stride', 1)
+    if stride > 1:
+        result['target_send_fps'] = 1000 / cfg['period'] / stride
+    result.update(waitlow=cfg.get('waitlow', 0), exposure=cfg.get('exposure', 0),
+                  cache_kib=cfg.get('cache', 0), stride=stride, replay=cfg.get('replay', 0),
+                  live_received=row.get('live_received'), history_received=row.get('history_received'),
+                  mean_luma=row.get('mean_luma'))
+    for key in ('hts', 'vts', 'lines', 'gain16', 'low_starts', 'low_ends', 'wait_us',
+                'dma_us', 'wait_max_us', 'capture_bytes', 'cache_us', 'cached', 'cache_used',
+                'oldest', 'cache_miss', 'replayed'):
+        result[key] = dev.get(key)
+    for i, n in enumerate(dev.get('long_wait', []), 1):
+        result[f'long_wait_phase{i}'] = n
+    if dev.get('captured') and dev.get('wait_us'):
+        n = dev['captured']
+        result.update(wait_ms_mean=dev['wait_us']/n/1000, dma_ms_mean=dev['dma_us']/n/1000,
+                      capture_bytes_mean=dev['capture_bytes']/n,
+                      history_span_s=max(0, dev['cached'] - 1)*cfg['period']/1000,
+                      cache_us_frame=dev['cache_us']/n)
     if 'device' not in row:
         result['issues'] = result['issues'] or 'missing_result'
         return result
     start, seconds = window(row)
     if recording:
         mean, steady, peak = recording.integrate(start, seconds)
+        if seconds == 60:
+            result['center40_mW'] = recording.middle40_mA * voltage
         energy = voltage*mean*seconds/1000
     elif row.get('power', {}).get('mean_current_a') is not None:
         p = row['power']

@@ -16,7 +16,8 @@ import time
 
 import aiohttp
 
-from .profiles import BLE, WIFI_DATA, WAKE, SUITES, OFF, PS, SIZES, DIMENSIONS, WORK, PAYLOAD, config, suite
+from .profiles import (BLE, WIFI_DATA, WAKE, SUITES, CAMERA_SUITES, EXPOSURES, OFF, PS,
+                       SIZES, DIMENSIONS, WORK, PAYLOAD, config, suite)
 
 ROOT = Path(__file__).resolve().parents[1]
 MODES = {
@@ -39,6 +40,8 @@ MODES = {
     'B16': '连续取图，BLE 连接并订阅，不上传',
 }
 HEADER = struct.Struct('<III')
+REPLAY_FLAG = 1 << 31
+R9_WIRE_DEFAULTS = dict(waitlow=0, exposure=0, cache=0, stride=1, replay=0)
 
 
 def secret(key):
@@ -56,7 +59,8 @@ def local_address(host):
 
 
 class Frames:
-    def __init__(self, host, run_id, expected=None, quick_ack=False, payload=0, save_flow=False):
+    def __init__(self, host, run_id, expected=None, quick_ack=False, payload=0, save_flow=False,
+                 stride=1, replay=0):
         self.host = host
         self.run_id = run_id
         self.count = self.total = self.last_seq = self.invalid = 0
@@ -64,6 +68,10 @@ class Frames:
         self.expected = expected
         self.quick_ack = quick_ack
         self.arrivals = []
+        self.stride, self.replay = stride, replay
+        self.replayed = self.next_history = 0
+        self.check_luma = False
+        self.luma_sum = 0
         self.bad_jpeg = 0
         self.payload = payload
         self.valid_vectors = 0
@@ -76,7 +84,11 @@ class Frames:
 
     def frame(self, seq, jpeg):
         now = time.monotonic()
-        if seq <= self.last_seq:
+        historical = bool(seq & REPLAY_FLAG)
+        seq &= ~REPLAY_FLAG
+        if (historical and (not self.next_history or seq != self.next_history) or
+                not historical and (self.next_history or seq <= self.last_seq or
+                                    self.stride > 1 and seq != self.last_seq + self.stride)):
             self.invalid += 1
             return
         if self.payload:
@@ -105,6 +117,10 @@ class Frames:
                     if image.size != self.expected:
                         raise ValueError('Unexpected JPEG dimensions')
                     image.load()
+                    if self.check_luma:
+                        # Keep only a scalar brightness check, never store frames.
+                        from PIL.Image import Resampling
+                        self.luma_sum += image.convert('L').resize((1, 1), Resampling.BOX).getpixel((0, 0))
             except (OSError, ValueError, SyntaxError):
                 self.bad_jpeg += 1
                 self.invalid += 1
@@ -112,7 +128,13 @@ class Frames:
         self.arrivals.append(now)
         self.count += 1
         self.total += len(jpeg)
-        self.last_seq = seq
+        if historical:
+            self.replayed += 1
+            self.next_history = seq + 1 if seq + 1 < self.last_seq - self.stride else 0
+        else:
+            self.last_seq = seq
+            if self.replay and seq % (self.stride * self.replay) == 0:
+                self.next_history = seq - 2 * self.stride + 1
 
     async def accept(self, reader, writer):
         self.clients.add(writer)
@@ -202,6 +224,28 @@ def summarize(cfg, status, frames):
     controls = {'work': 0, 'payload': 0, 'depth': 4, 'gate': 0, 'pm': 0}
     if status.get('revision', 0) >= 8:
         controls.update(active=0, batch=1, group=1)
+    if status.get('revision', 0) >= 9:
+        controls.update(R9_WIRE_DEFAULTS)
+    stride, replay = cfg.get('stride', 1), cfg.get('replay', 0)
+    if cfg.get('cache'):
+        count = status.get('cached', 0)
+        if (status.get('cache_miss') or not 0 < count <= status['captured'] or
+                status.get('oldest') != status['captured'] - count + 1 or
+                not 0 < status.get('cache_used', 0) <= cfg['cache'] * 1024):
+            reasons.append('history_invalid')
+    if cfg.get('waitlow') and (not status['captured'] or
+            status.get('low_starts') != status['captured'] or status.get('low_ends') != status['captured']):
+        reasons.append('wait_clock_unconfirmed')
+    if stride > 1:
+        target_captures = math.ceil(duration*1000/cfg['period'])
+        live = target_captures // stride
+        backfill = live // replay * (stride - 1) if replay else 0
+        if status['captured'] != target_captures:
+            reasons.append('capture_count')
+        if frames.count - frames.replayed != live:
+            reasons.append('below_send_target')
+        if frames.replayed != backfill or frames.next_history or status.get('replayed') != backfill:
+            reasons.append('replay_count')
     if status.get('revision', 0) >= 7 and any(status.get(k) != cfg.get(k, default)
                                              for k, default in controls.items()):
         reasons.append('control_mismatch')
@@ -210,7 +254,7 @@ def summarize(cfg, status, frames):
         # A capture group flushes even its first short motion batch. Count
         # capture groups there, and payload batches for uniform acquisition.
         n = status['captured'] if cfg.get('group', 1) > 1 and payload >= 2 and sent else sent
-        expected = math.ceil(n / cfg.get('batch', 1))
+        expected = sent - frames.replayed if replay else math.ceil(n / cfg.get('batch', 1))
         if status.get('bursts') != expected:
             reasons.append('burst_count')
     if status.get('oversize'):
@@ -240,7 +284,7 @@ def summarize(cfg, status, frames):
         target = cfg['sensor'] / 1000
         if vsync_fps is None or abs(vsync_fps - target) > max(1.1/duration, target * .05):
             reasons.append('sensor_rate_mismatch')
-    if not work and mode in (7, 8, 10, 12) and not cfg.get('kbps') and frames.count < (
+    if stride == 1 and not work and mode in (7, 8, 10, 12) and not cfg.get('kbps') and frames.count < (
             math.floor(duration*1000/cfg['period']) - int(payload >= 2)):
         reasons.append('below_send_target')
     if cfg.get('kbps') and frames.total > cfg['kbps'] * duration * 125:
@@ -254,6 +298,10 @@ def summarize(cfg, status, frames):
                 invalid=frames.invalid, read_fps=status['captured']/duration,
                 receive_fps=frames.count/duration, jpeg_mbps=0 if payload else frames.total*8/duration/1e6,
                 issues=reasons)
+    if stride > 1:
+        result.update(live_received=frames.count - frames.replayed, history_received=frames.replayed)
+    if frames.check_luma and frames.count:
+        result['mean_luma'] = round(frames.luma_sum / frames.count, 2)
     if frames.valid_vectors:
         result['flow_mean_px'] = frames.magnitude / frames.valid_vectors
     if frames.fields is not None:
@@ -267,7 +315,8 @@ async def measure(client, args, cfg):
     verify = mode in (8, 10) and cfg.get('off') == 3
     payload = cfg.get('payload', 0)
     frames = Frames(args.host, run_id, DIMENSIONS[cfg['vga']] if verify and not payload else None,
-                    cfg.get('pipe'), payload, args.save_flow)
+                    cfg.get('pipe'), payload, args.save_flow, cfg.get('stride', 1), cfg.get('replay', 0))
+    frames.check_luma = bool(frames.expected and args.action == 'sweep' and args.modes[0] in CAMERA_SUITES)
     port = (args.port or 18090) if cfg.get('pull') else 0
     monitor = None
     stop = asyncio.Event()
@@ -392,6 +441,10 @@ async def main(args, configs):
         if status.get('revision', 1) < 8 and any(
                 c.get('active') or c.get('batch', 1) != 1 or c.get('group', 1) != 1 for c in configs):
             raise RuntimeError('PowerBench revision 8 is required for active, batch or group')
+        camera_suite = args.action == 'sweep' and args.modes[0] in CAMERA_SUITES
+        if status.get('revision', 1) < 9 and (camera_suite or any(
+                c.get(k, default) != default for c in configs for k, default in R9_WIRE_DEFAULTS.items())):
+            raise RuntimeError('PowerBench revision 9 required for camera and history experiments')
         if any(c['pm'] for c in configs) and not status.get('pm_available'):
             raise RuntimeError('Automatic Light Sleep requires the PM + tickless IDF build')
         if any(c.get('active') for c in configs):
@@ -461,6 +514,12 @@ def cli():
     p.add_argument('--save-flow', action='store_true', help='Include received 16x16 vectors in JSONL')
     p.add_argument('--gate-xclk', action='store_true')
     p.add_argument('--auto-sleep', action='store_true')
+    p.add_argument('--wait-low', action='store_true', help='Allow 80 MHz during camera DMA, inhibit sleep until ready')
+    p.add_argument('--exposure', choices=EXPOSURES, default='auto',
+                   help='Auto, 10 warmup frames, freeze exposure and gain, or halve frozen exposure')
+    p.add_argument('--cache-kib', type=int, default=0, help='PSRAM JPEG history, 0 or 128..4096 KiB')
+    p.add_argument('--send-every', type=int, default=1, help='Send every Nth captured JPEG, 1..16')
+    p.add_argument('--replay-every', type=int, default=0, help='Backfill the prior interval every K live sends, 2..60')
     p.add_argument('--pm-build', action='store_true', help='ota only: use firmware/idf build')
     p.add_argument('--start-case', type=int, default=1)
     p.add_argument('--end-case', type=int)

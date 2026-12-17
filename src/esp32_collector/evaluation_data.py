@@ -19,11 +19,20 @@ from typing import Any, Collection
 from .replay import video_duration
 
 
-DATASETS = ("ovo-bench", "holoassist", "proassist", "egoschema")
+DATASETS = ("ovo-bench", "holoassist", "proassist", "egoschema", "egostream")
 PROASSIST_SPLITS = ("train", "val", "test")
 PROASSIST_FPS = 2
 _EPSILON = 1e-6
 _OVO_CHECKPOINT_TASKS = frozenset({"REC", "SSR", "CRR"})
+EGOSTREAM_RECALL_ORDER = (
+    "instant_recall",
+    "short_term_recall",
+    "short_mid_term_recall",
+    "mid_term_recall",
+    "mid_long_term_recall",
+    "long_term_recall",
+    "ultra_long_term",
+)
 
 
 @dataclass(frozen=True)
@@ -63,6 +72,8 @@ def load_cases(
         yield from _load_holoassist(manifest_path, records)
     elif dataset == "egoschema":
         yield from _load_egoschema(manifest_path.parent, records)
+    elif dataset == "egostream":
+        yield from _load_egostream(manifest_path, records)
     else:
         yield from _load_proassist(manifest_path, records, split, proassist_clip_ids)
 
@@ -87,6 +98,101 @@ def _load_egoschema(root: Path, questions: list[dict]) -> Iterator[EvaluationCas
         stop_s = video_duration(media)
         target = _target(uid, "video-qa", "choice", labels[expected], 0.0, stop_s, options=options)
         yield EvaluationCase("egoschema", f"egoschema:{uid}", uid, media, prompt, (target,), stop_s=stop_s)
+
+
+def _egostream_media(manifest_path: Path, subfolder: str, video_id: str) -> Path:
+    candidates = [
+        manifest_path.parent / "videos" / subfolder / f"{video_id}.mp4",
+        manifest_path.parent.parent / "videos" / subfolder / f"{video_id}.mp4",
+        manifest_path.parent / subfolder / f"{video_id}.mp4",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise ValueError(f"Missing EgoStream video for {subfolder}/{video_id}: {candidates[0]}")
+
+
+def _load_egostream(manifest_path: Path, records: list[Any]) -> Iterator[EvaluationCase]:
+    option_order_path = manifest_path.parent / "egostream_option_order.json"
+    option_order = _read_json(option_order_path) if option_order_path.is_file() else {}
+    grouped: dict[tuple[str, str], list[tuple[float, str, dict]]] = {}
+    media_by_clip: dict[tuple[str, str], Path] = {}
+
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError(f"Invalid EgoStream entry in {manifest_path}")
+        video_id = record.get("video_id")
+        if not isinstance(video_id, str) or not video_id.strip():
+            continue
+        subfolder = str(record.get("subfolder") or "").strip()
+        aid = str(record.get("annotation_id"))
+        question = str(record.get("question", "")).strip()
+        correct = str(record.get("correct_answer", record.get("answer", ""))).strip()
+        wrong = [str(item).strip() for item in (record.get("wrong_answers") or [])]
+        if not question or not correct or not wrong:
+            continue
+
+        ordered = option_order.get(aid)
+        if isinstance(ordered, list) and correct in ordered:
+            options = [str(item) for item in ordered]
+        else:
+            options = sorted([correct, *wrong])
+        expected_idx = options.index(correct)
+        labels = [_choice_label(i) for i in range(len(options))]
+        rendered = "\n".join(f"{label}. {opt}" for label, opt in zip(labels, options))
+        prompt = f"Question: {question}\nOptions:\n{rendered}\nOnly give the best option's letter directly."
+
+        categories = record.get("categories") or []
+        primary_category = str(record.get("primary_category") or (categories[0] if categories else "unknown"))
+        aqt = record.get("absolute_question_times") or {}
+        rqt = record.get("relative_question_times") or {}
+        key = (subfolder, video_id)
+        if key not in media_by_clip:
+            media_by_clip[key] = _egostream_media(manifest_path, subfolder, video_id)
+
+        for regime in EGOSTREAM_RECALL_ORDER:
+            raw_time = aqt.get(regime)
+            if raw_time is None:
+                continue
+            query_s = float(raw_time)
+            if query_s <= 0:
+                continue
+            delay_val = rqt.get(regime)
+            target = _target(
+                f"{aid}:{regime}",
+                regime,
+                "choice",
+                labels[expected_idx],
+                0.0,
+                query_s,
+                options=options,
+                answer=correct,
+                category=primary_category,
+                annotation_id=aid,
+                delay_s=float(delay_val) if delay_val is not None else None,
+                checkpoint_s=query_s,
+            )
+            grouped.setdefault(key, []).append((query_s, prompt, target))
+
+    for (subfolder, video_id), items in grouped.items():
+        items.sort(key=lambda item: item[0])
+        media = media_by_clip[(subfolder, video_id)]
+        clip_id = f"{subfolder}/{video_id}" if subfolder else video_id
+        prompts = tuple((query_s, prompt) for query_s, prompt, _ in items)
+        targets = tuple(
+            dict(target, request_id=str(index), case_id=f"egostream:{target['id']}")
+            for index, (_, _, target) in enumerate(items, 1)
+        )
+        yield EvaluationCase(
+            dataset="egostream",
+            id=f"egostream:video:{clip_id}",
+            clip_id=clip_id,
+            media=media,
+            prompt="",
+            targets=targets,
+            stop_s=items[-1][0],
+            prompts=prompts,
+        )
 
 
 def _load_ovo(manifest_path: Path, records: list[Any]) -> Iterator[EvaluationCase]:

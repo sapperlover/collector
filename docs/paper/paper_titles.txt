@@ -9,4 +9,4 @@ Dispider
 Vinci2+vinci - 长期助手，部署
 *ActiveEye - 部署，边判断
 *EventHOI - 面向HOI，测了实际板的分解能耗，很多思路相似（如调帧率，探测所需最小信息）
-*Egostream - 事件标注的长期辅助数据集，很多无训练的主动框架并评测，qwen3-VL 8B
+*Egostream - 事件标注的长期辅助数据集，被动四选一的长期情景记忆诊断基准，统一 KV-cache 记忆管理评测框架，qwen3-VL 8B

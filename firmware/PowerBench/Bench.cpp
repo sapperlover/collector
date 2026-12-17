@@ -21,6 +21,7 @@
 #include <lwip/sockets.h>
 
 #include "Hardware.h"
+#include "JpegRing.h"
 #include "BenchBle.h"
 #include "SparseFlow.h"
 #include "secrets.h"
@@ -56,6 +57,10 @@ struct Run {
   int active, batch, group, rssiStart, rssiEnd, rejectCode;
   uint32_t bursts, rejectMask, triggers;
   uint32_t minCaptureGap, maxCaptureGap;
+  int waitLow, exposure, cache, stride, replay, lines, gain16;
+  uint32_t lowStarts, lowEnds, waitMaxUs, longWait[3];
+  uint64_t waitUs, dmaUs, captureBytes, cacheUs;
+  uint32_t cached, cacheUsed, oldest, cacheMiss, replayed;
 };
 // All experiments return via timer wake. No experiment writes NVS.
 RTC_DATA_ATTR Run run;
@@ -120,6 +125,23 @@ bool clockMHz(int mhz) {
     return (mhz == run.cpu ? esp_pm_lock_acquire(cpuLock) : esp_pm_lock_release(cpuLock)) == ESP_OK;
 #endif
   return setCpuFrequencyMhz(mhz) && getCpuFrequencyMhz() == (uint32_t)mhz;
+}
+// Keep CPU_MAX held to inhibit sleep while XCLK/DMA are active. RTOS
+// tasks also hold CPU_MAX when scheduled, so cap the PM policy itself.
+bool waitClock(bool enter) {
+#if CONFIG_PM_ENABLE && CONFIG_FREERTOS_USE_TICKLESS_IDLE && CONFIG_PM_LIGHT_SLEEP_CALLBACKS && CONFIG_ESP_SLEEP_DEBUG
+  if (!enter) run.lowEnds += getCpuFrequencyMhz() == 80;
+  esp_pm_config_t cfg{};
+  cfg.max_freq_mhz = enter ? 80 : run.cpu;
+  cfg.min_freq_mhz = run.idle;
+  cfg.light_sleep_enable = true;
+  if (esp_pm_configure(&cfg) != ESP_OK || getCpuFrequencyMhz() != (uint32_t)cfg.max_freq_mhz)
+    return false;
+  if (enter) ++run.lowStarts;
+  return true;
+#else
+  return false;
+#endif
 }
 void waitUntil(int64_t when) {
   while (true) {
@@ -280,6 +302,8 @@ uint32_t workerErrors, workerCutoff;
 // asleep. The worker sees only complete batches or the final short batch.
 Packet *staged[maxDepth];
 int stagedCount;
+JpegRing history;
+constexpr uint32_t replayFlag = 1UL << 31;
 
 void flushBatch() {
   if (!stagedCount) return;
@@ -345,6 +369,14 @@ void joinSender() {
   // Each experiment terminates in timer sleep, which releases the pool.
 }
 
+void stage(Packet *packet, uint32_t seq) {
+  packet->seq = seq;
+  packet->queued = millis();
+  run.queuePeak = max(run.queuePeak, (uint32_t)(run.depth - uxQueueMessagesWaiting(freeQ)));
+  staged[stagedCount++] = packet;
+  if (!run.replay && stagedCount == run.batch) flushBatch();
+}
+
 void enqueue(camera_fb_t *fb) {
   Packet *packet;
   if (fb->len > (run.payload ? 1024 : maxJpeg)) { ++run.oversize; return; }
@@ -354,11 +386,23 @@ void enqueue(camera_fb_t *fb) {
   }
   memcpy(packet->frame.buf, fb->buf, fb->len);
   packet->frame.len = fb->len;
-  packet->seq = run.captured;
-  packet->queued = millis();
-  run.queuePeak = max(run.queuePeak, (uint32_t)(run.depth - uxQueueMessagesWaiting(freeQ)));
-  staged[stagedCount++] = packet;
-  if (stagedCount == run.batch) flushBatch();
+  stage(packet, run.captured);
+  if (!run.replay) return;
+  // Send live first, then fill the previous interval's holes, excluding
+  // both already-sent keyframes. Copy before releasing to the TX worker.
+  if ((run.captured / run.stride) % run.replay == 0) {
+    for (uint32_t seq = run.captured - 2 * run.stride + 1; seq < run.captured - run.stride; ++seq) {
+      if (xQueueReceive(freeQ, &packet, 0) != pdTRUE) { ++run.queueDrops; continue; }
+      if (!history.read(seq, packet->frame.buf, maxJpeg, packet->frame.len)) {
+        ++run.cacheMiss;
+        xQueueSend(freeQ, &packet, 0);
+        continue;
+      }
+      stage(packet, replayFlag | seq);
+      ++run.replayed;
+    }
+  }
+  flushBatch();
 }
 
 // A pair of successive gray frames yields one motion packet. Never fabricate
@@ -392,6 +436,8 @@ void grab(bool sendIt, int64_t until) {
   int64_t resumeUs = esp_timer_get_time();
   if (run.gate && !cameraClock(true)) finish("clock_resume");
   if (retain && !cameraStandby(false)) finish("camera_resume");
+  if (run.waitLow && !waitClock(true)) finish("wait_clock");
+  int64_t waitStart = esp_timer_get_time();
   camera_fb_t *fb = esp_camera_fb_get();
   // First DMA buffer timestamp is since boot. Reject stale queued images.
   while (retain && fb && fb->timestamp.tv_sec * 1000000LL + fb->timestamp.tv_usec < resumeUs) {
@@ -399,6 +445,8 @@ void grab(bool sendIt, int64_t until) {
     esp_camera_fb_return(fb);
     fb = nowMs() < until ? esp_camera_fb_get() : nullptr;
   }
+  int64_t ready = esp_timer_get_time();
+  if (run.waitLow && !waitClock(false)) finish("restore_clock");
   if (retain) {
     bool stopped = cameraStandby(true) && (!run.gate || cameraClock(false));
     run.activeMs += (esp_timer_get_time() - resumeUs) / 1000;
@@ -420,6 +468,27 @@ void grab(bool sendIt, int64_t until) {
     lastCapture = current;
   }
   ++run.captured;
+  if (retain) {
+    uint32_t wait = ready - waitStart;
+    run.waitUs += wait;
+    run.waitMaxUs = max(run.waitMaxUs, wait);
+    if (wait >= 40000) ++run.longWait[(run.captured - 1) % 3];
+    int64_t stamp = fb->timestamp.tv_sec * 1000000LL + fb->timestamp.tv_usec;
+    run.dmaUs += ready - stamp;
+    run.captureBytes += fb->len;
+  }
+  if (run.cache) {
+    int64_t begin = esp_timer_get_time();
+    if (!history.push(run.captured, fb->buf, fb->len)) {
+      esp_camera_fb_return(fb);
+      finish("history_overflow");
+    }
+    run.cacheUs += esp_timer_get_time() - begin;
+    run.cached = history.count();
+    run.cacheUsed = history.used();
+    run.oldest = history.oldest();
+  }
+  if (run.stride > 1 && run.captured % run.stride) sendIt = false;
   if (run.mode == 7 || run.mode == 12) {
     // Schedule by frame availability, not by the time fb_get started waiting.
     int64_t arrival = nowMs();
@@ -528,6 +597,8 @@ void experiment() {
   if (run.mic && !wakeMode() && !micOn()) finish("mic_init");
   if ((continuous() || run.off == 3) &&
       !cameraOn(run.vga, run.quality, continuous(), run.xclk, run.pllDiv, run.payload != Jpeg)) finish("camera_init");
+  if (run.exposure && !prepareExposure(run.exposure, run.hts, run.vts, run.lines, run.gain16))
+    finish("exposure_setup");
   if (run.off == 3 && !cameraStandby(true)) finish("camera_standby");
   if (run.gate && !cameraClock(false)) finish("clock_gate");
   if (run.payload != Jpeg) {
@@ -545,6 +616,12 @@ void experiment() {
     benchBleConfigure(run.gap, run.interval, run.phy, run.phyRc, run.dleRc);
   }
   if (run.pipe && !startSender()) finish("sender_init");
+  if (run.cache) {
+    size_t bytes = run.cache * 1024U;
+    auto memory = (uint8_t *)ps_malloc(bytes);
+    if (!memory) finish("history_memory");
+    history.init(memory, bytes);
+  }
   if (run.autoSleep && !startPm()) finish("pm_init");
 #if BENCH_WIFI_TIMING
   // Same units and setter as IDF 5.5.4 wifi_init.c. No readback API.
@@ -691,6 +768,11 @@ void startRun() {
   cfg.active = optionalParam("active", 0, 60, 0);
   cfg.batch = optionalParam("batch", 1, maxDepth, 1);
   cfg.group = optionalParam("group", 1, maxDepth, 1);
+  cfg.waitLow = optionalParam("waitlow", 0, 1, 0);
+  cfg.exposure = optionalParam("exposure", 0, 3, 0);
+  cfg.cache = optionalParam("cache", 0, 4096, 0);
+  cfg.stride = optionalParam("stride", 1, maxDepth, 1);
+  cfg.replay = optionalParam("replay", 0, 60, 0);
   cfg.quality = param("quality", 6, 50);
   cfg.threshold = param("threshold", 1, 255);
   cfg.port = param("port", 0, 65535);
@@ -706,6 +788,15 @@ void startRun() {
       (cfg.off == 3 && !cold) || (cfg.vga >= 2 && cfg.mode == 11) ||
       (cfg.vga == 3 && cfg.off != 3) ||
       cfg.work < 0 || cfg.payload < 0 || cfg.gate < 0 || cfg.autoSleep < 0 ||
+      cfg.waitLow < 0 || cfg.exposure < 0 || (cfg.cache && cfg.cache < 128) ||
+      cfg.stride < 1 || (cfg.replay && cfg.replay < 2) ||
+      ((cfg.waitLow || cfg.exposure || cfg.cache || cfg.stride > 1 || cfg.replay) &&
+       ((cfg.mode != 8 && cfg.mode != 15) || cfg.off != 3 || cfg.payload != Jpeg ||
+        cfg.work == Standby || cfg.group != 1 || cfg.kbps)) ||
+      (cfg.waitLow && (!cfg.autoSleep || cfg.idle != 80)) ||
+      (cfg.stride > 1 && (cfg.mode != 8 || cfg.work != Full || !cfg.pipe || cfg.batch != 1 ||
+                          cfg.seconds * 1000 < cfg.period * cfg.stride)) ||
+      (cfg.replay && (!cfg.cache || cfg.stride <= 1 || cfg.depth < cfg.stride)) ||
       cfg.depth < 1 || (cfg.depth != 4 && !cfg.pipe) ||
       (cfg.active && (!BENCH_WIFI_TIMING || cfg.active < 8 || cfg.mode != 8 ||
                       (cfg.powerSave != 1 && cfg.powerSave != 2))) ||
@@ -753,9 +844,14 @@ void startRun() {
 }
 void status() {
   if (!authorized()) return;
-  char buf[1900];
-  snprintf(buf, sizeof(buf),
-    "{\"protocol\":%u,\"revision\":8,\"build\":\"%s %s\",\"ota\":%s,\"slot\":\"%s\",\"psram\":%u,"
+  static char buf[3000];
+  int length = snprintf(buf, sizeof(buf),
+    "{\"protocol\":%u,\"revision\":9,\"build\":\"%s %s\",\"ota\":%s,\"slot\":\"%s\",\"psram\":%u,"
+    "\"waitlow\":%d,\"exposure\":%d,\"cache\":%d,\"stride\":%d,\"replay\":%d,"
+    "\"lines\":%d,\"gain16\":%d,\"low_starts\":%u,\"low_ends\":%u,"
+    "\"wait_us\":%llu,\"dma_us\":%llu,\"wait_max_us\":%u,\"long_wait\":[%u,%u,%u],"
+    "\"capture_bytes\":%llu,\"cache_us\":%llu,\"cached\":%u,\"cache_used\":%u,"
+    "\"oldest\":%u,\"cache_miss\":%u,\"replayed\":%u,"
     "\"active_available\":%s,\"active\":%d,\"batch\":%d,\"group\":%d,\"bursts\":%u,"
     "\"rssi_start\":%d,\"rssi_end\":%d,\"reject_code\":%d,\"reject_mask\":%u,\"triggers\":%u,"
     "\"min_capture_gap_ms\":%u,\"max_capture_gap_ms\":%u,"
@@ -770,6 +866,13 @@ void status() {
     "\"align_ms\":%u,\"stale\":%u,\"active_ms\":%u,\"cutoff\":%u,\"errors\":%u,\"missed\":%u,\"cycles\":%u,\"failure\":\"%s\"}",
     version, __DATE__, __TIME__, maintenance ? "true" : "false",
     esp_ota_get_running_partition()->label, (unsigned)ESP.getPsramSize(),
+    run.waitLow, run.exposure, run.cache, run.stride, run.replay,
+    run.lines, run.gain16, (unsigned)run.lowStarts, (unsigned)run.lowEnds,
+    (unsigned long long)run.waitUs, (unsigned long long)run.dmaUs, (unsigned)run.waitMaxUs,
+    (unsigned)run.longWait[0], (unsigned)run.longWait[1], (unsigned)run.longWait[2],
+    (unsigned long long)run.captureBytes, (unsigned long long)run.cacheUs,
+    (unsigned)run.cached, (unsigned)run.cacheUsed, (unsigned)run.oldest,
+    (unsigned)run.cacheMiss, (unsigned)run.replayed,
     BENCH_WIFI_TIMING ? "true" : "false", run.active, run.batch, run.group, (unsigned)run.bursts,
     run.rssiStart, run.rssiEnd, run.rejectCode, (unsigned)run.rejectMask, (unsigned)run.triggers,
     (unsigned)run.minCaptureGap, (unsigned)run.maxCaptureGap,
@@ -785,7 +888,8 @@ void status() {
     run.mtu, run.intervalUnits, (unsigned)run.retries, (unsigned)run.sendMs, (unsigned)run.maxSendMs,
     (unsigned)run.alignMs, (unsigned)run.stale, (unsigned)run.activeMs, (unsigned)run.cutoff, (unsigned)run.errors, (unsigned)run.missed,
     (unsigned)run.cycles, run.failure);
-  api.send(200, "application/json", buf);
+  if (length < 0 || (size_t)length >= sizeof(buf)) api.send(500, "text/plain", "status overflow");
+  else api.send(200, "application/json", buf);
 }
 void ota() {
   if (!authorized()) return;

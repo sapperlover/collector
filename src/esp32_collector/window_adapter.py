@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 PIPELINE_ID = "window"
 WINDOW_MODE = "recent-window"
-PENDING_QUERIES = 4
+PENDING_QUERIES = 16
 COUNTERS = ("frames_received", "frames_sampled", "frames_invalid", "frames_dropped", "windows", "answers", "errors")
 Answer = Callable[[Sequence["Image"], str], str]
 
@@ -189,7 +189,7 @@ def create_app(answer: Answer, *, window_frames: int = 4, fps: float = 1.0,
                             if control.get("type") == "input.end":
                                 if (not text_only and not frames) or stream_identity(control) != stream_id:
                                     raise ValueError("Invalid end-of-stream marker")
-                                pending.put_nowait(None)
+                                await pending.put(None)
                                 await worker
                                 await emit("status", {"state": "stream_finished", "scope": "stream",
                                                       "max_queue_depth": max_queue_depth,
@@ -199,13 +199,12 @@ def create_app(answer: Answer, *, window_frames: int = 4, fps: float = 1.0,
                             question = TextInput.from_event(control)
                             await bind(question.stream_id)
                             needs_frame = not text_only and not frames
-                            if needs_frame or pending.qsize() >= PENDING_QUERIES:
-                                detail = "No video frame received yet" if needs_frame else "Question queue is full"
+                            if needs_frame:
                                 await emit("status", {"state": "input_rejected", "request_id": question.request_id,
-                                                      "detail": detail})
+                                                      "detail": "No video frame received yet"})
                                 continue
                             # Capture the window before reading any more frames from the socket.
-                            pending.put_nowait(Query(question, tuple(frames), received_ns))
+                            await pending.put(Query(question, tuple(frames), received_ns))
                             max_queue_depth = max(max_queue_depth, pending.qsize())
                     except (ValueError, RecursionError):
                         if message.type == WSMsgType.BINARY:
