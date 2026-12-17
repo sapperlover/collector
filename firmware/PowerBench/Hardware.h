@@ -2,7 +2,8 @@
 #include <Arduino.h>
 #include <esp_camera.h>
 
-bool cameraOn(int size, int quality, bool continuous, int xclk, int pllDiv);
+bool cameraOn(int size, int quality, bool continuous, int xclk, int pllDiv, bool gray = false);
+bool cameraClock(bool enable);
 bool cameraOff(bool standby = false);
 bool micOn();
 void micOff();

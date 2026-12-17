@@ -2,11 +2,14 @@
 #include <driver/i2s_pdm.h>
 #include <img_converters.h>
 #include <driver/pulse_cnt.h>
+#include <driver/gpio.h>
+#include <soc/gpio_struct.h>
+#include <soc/gpio_sig_map.h>
 
 static bool running;
 static i2s_chan_handle_t mic;
 
-bool cameraOn(int size, int quality, bool continuous, int xclk, int pllDiv) {
+bool cameraOn(int size, int quality, bool continuous, int xclk, int pllDiv, bool gray) {
   if (!psramFound() || running) return false;
   camera_config_t c{};
   // XIAO ESP32-S3 Sense, OV3660 expansion board.
@@ -20,7 +23,8 @@ bool cameraOn(int size, int quality, bool continuous, int xclk, int pllDiv) {
   c.xclk_freq_hz = xclk * 1000000;
   c.ledc_timer = LEDC_TIMER_0;
   c.ledc_channel = LEDC_CHANNEL_0;
-  c.pixel_format = PIXFORMAT_JPEG;
+  c.pixel_format = gray ? PIXFORMAT_GRAYSCALE : PIXFORMAT_JPEG;
+  // Reserve a VGA-sized DMA buffer for the custom 384 square crop.
   c.frame_size = size == 2 ? FRAMESIZE_128X128 : size ? FRAMESIZE_VGA : FRAMESIZE_QVGA;
   c.jpeg_quality = quality;
   c.fb_location = CAMERA_FB_IN_PSRAM;
@@ -30,10 +34,33 @@ bool cameraOn(int size, int quality, bool continuous, int xclk, int pllDiv) {
   running = true;
   auto s = esp_camera_sensor_get();
   if (!s || s->id.PID != OV3660_PID || s->set_vflip(s, 1) != 0 ||
+      (size == 3 && (s->set_framesize(s, FRAMESIZE_320X320) ||
+       s->set_reg(s, 0x3808, 0xffff, 384) || s->set_reg(s, 0x380a, 0xffff, 384) ||
+       s->get_reg(s, 0x3808, 0xffff) != 384 || s->get_reg(s, 0x380a, 0xffff) != 384)) ||
       (pllDiv != 1 && (!s->set_pll ||
        s->set_pll(s, 0, xclk == 16 ? 24 : 30, pllDiv, 0, 3, 0, 1, xclk == 16 ? 8 : 10)))) {
     cameraOff();
     return false;
+  }
+  return true;
+}
+
+// S3: gate only the XCLK output to the sensor while SCCB standby is asserted.
+// Preserve the camera driver's GPIO matrix routing, including output enable.
+static uint32_t clockRoute;
+bool cameraClock(bool enable) {
+  auto &route = GPIO.func_out_sel_cfg[10];
+  if (!enable && !clockRoute) {
+    if (route.func_sel != CAM_CLK_IDX || gpio_set_level(GPIO_NUM_10, 0) != ESP_OK) return false;
+    clockRoute = route.val;
+    route.func_sel = SIG_GPIO_OUT_IDX;
+    return route.func_sel == SIG_GPIO_OUT_IDX;
+  }
+  if (enable && clockRoute) {
+    route.val = clockRoute;
+    clockRoute = 0;
+    delayMicroseconds(500);
+    return route.func_sel == CAM_CLK_IDX;
   }
   return true;
 }
@@ -47,7 +74,7 @@ bool cameraStandby(bool standby) {
 
 bool cameraOff(bool standby) {
   if (!running) return true;
-  bool ok = !standby || cameraStandby(true);
+  bool ok = cameraClock(true) && (!standby || cameraStandby(true));
   running = false;
   if (esp_camera_deinit() != ESP_OK) ok = false;
   // No dedicated PWDN pin. Stop the sensor clock, do not claim rail isolation.

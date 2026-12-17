@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 import zipfile
 
-from .profiles import BLE, WAKE, WIFI_DATA, OFF, SIZES, PS
+from .profiles import BLE, WAKE, WIFI_DATA, OFF, SIZES, PS, WORK, PAYLOAD
 
 
 def window(row):
@@ -70,7 +70,36 @@ def metrics(row, recording, voltage):
     mode = cfg['mode']
     n = row.get('received')
     issues = list(row.get('issues', []))
-    result = dict(case=row.get('case'), time=row['time'], mode=f'B{mode}',
+    payload, work = cfg.get('payload', 0), cfg.get('work', 0)
+    flows = dev.get('flows', 0)
+    result = dict(case=row.get('case'), suite=row.get('suite'), time=row['time'], mode=f'B{mode}',
+                  work=WORK[work], payload=PAYLOAD[payload], build=dev.get('build'),
+                  depth=cfg.get('depth', 4) if cfg.get('pipe') else 0, oversize=dev.get('oversize'),
+                  gate_xclk=cfg.get('gate', 0), auto_sleep=cfg.get('pm', 0),
+                  active=cfg.get('active', dev.get('active', 0)),
+                  batch=cfg.get('batch', dev.get('batch', 1)),
+                  group=cfg.get('group', dev.get('group', 1)),
+                  bursts=dev.get('bursts'), rssi_start=dev.get('rssi_start'),
+                  rssi_end=dev.get('rssi_end'), reject_code=dev.get('reject_code'),
+                  reject_mask=dev.get('reject_mask'), triggers=dev.get('triggers'),
+                  min_capture_gap_ms=dev.get('min_capture_gap_ms'),
+                  max_capture_gap_ms=dev.get('max_capture_gap_ms'),
+                  last_arrival_vs_end_ms=row.get('last_arrival_vs_end_ms'),
+                  sleeps=dev.get('sleeps'), sleep_us=dev.get('sleep_us'), sleep_rejected=dev.get('rejected'),
+                  sleep_pct=dev.get('sleep_us', 0)/(cfg['seconds']*10000) if cfg.get('pm') else None,
+                  captured=dev.get('captured'),
+                  flows=flows, valid_vectors=dev.get('valid_vectors'), flow_mean_px=row.get('flow_mean_px'),
+                  valid_pct=dev.get('valid_vectors', 0)*100/(256*flows) if flows else None,
+                  flow_ms_mean=dev.get('flow_us', 0)/(1000*flows) if flows else None,
+                  max_flow_us=dev.get('max_flow_us') if flows else None,
+                  payload_bytes=row.get('received_bytes'), payload_kbps=row.get('received_bytes', 0)*8/cfg['seconds']/1000,
+                  revision=dev.get('revision'), pipe=cfg.get('pipe', 0), pull=cfg.get('pull', 0),
+                  ble_phy=cfg.get('phy', 0), tx_phy=dev.get('tx_phy'), rx_phy=dev.get('rx_phy'),
+                  phy_rc=dev.get('phy_rc'), dle_rc=dev.get('dle_rc'), connections=dev.get('connections'),
+                  queue_peak=dev.get('queue_peak'), queue_drops=dev.get('queue_drops'),
+                  queue_wait_ms=dev.get('queue_wait_ms'), idle_ms=dev.get('idle_ms'),
+                  decoded=row.get('decoded'), bad_jpeg=row.get('bad_jpeg'),
+                  late_frames=row.get('late_frames'), max_gap_ms=row.get('max_gap_ms'),
                   link='BLE' if mode in BLE else 'WiFi' if mode in WIFI_DATA | {2,5} else 'off',
                   ps=cfg['ps'], wifi_ps=PS[cfg['ps']], cpu_MHz=cfg.get('cpu',240), idle_MHz=cfg.get('idle',240),
                   camera_off=OFF[cfg.get('off',0)], size=SIZES[cfg['vga']].upper(),
@@ -80,14 +109,14 @@ def metrics(row, recording, voltage):
                   ble_actual_ms=(dev.get('interval_units',0)*1.25 or None),
                   align_ms=dev.get('align_ms',0), ble_retries=dev.get('ble_retries'), send_ms=dev.get('send_ms'),
                   max_send_ms=dev.get('max_send_ms'), stale=dev.get('stale'), active_ms=dev.get('active_ms'),
-                  target_capture_fps=1000/cfg['period'] if mode in (8,10,15) else None,
+                  target_capture_fps=1000/cfg['period'] if mode in (8,10,15) and work != 1 else None,
                   quality=cfg['quality'], seconds=cfg['seconds'], mic=cfg['mic'], tx_dBm=cfg['tx']/4,
                   target_sensor_fps=cfg.get('sensor',0)/1000 or None,
-                  target_send_fps=1000/cfg['period'] if mode in {7,8,9,10,12,14} else None,
+                  target_send_fps=1000/cfg['period'] if mode in {7,8,9,10,12,14} and not work else None,
                   budget_kbps=cfg.get('kbps',0), sensor_fps=row.get('sensor_fps'),
                   read_fps=row.get('read_fps'), receive_fps=row.get('receive_fps'),
-                  received=n, jpeg_bytes=row.get('received_bytes'), jpeg_bytes_mean=row.get('jpeg_bytes_mean'),
-                  jpeg_kbps=1000*row.get('jpeg_mbps',0), budget_skipped=dev.get('budget_skipped'),
+                  received=n, jpeg_bytes=None if payload else row.get('received_bytes'), jpeg_bytes_mean=row.get('jpeg_bytes_mean'),
+                  jpeg_kbps=None if payload else 1000*row.get('jpeg_mbps',0), budget_skipped=dev.get('budget_skipped'),
                   missed=dev.get('missed'), ack_ms=row.get('ack_ms'), issues='|'.join(issues))
     if 'device' not in row:
         result['issues'] = result['issues'] or 'missing_result'

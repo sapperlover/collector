@@ -16,7 +16,7 @@ import time
 
 import aiohttp
 
-from .profiles import BLE, WIFI_DATA, WAKE, SUITES, OFF, PS, SIZES, config, suite
+from .profiles import BLE, WIFI_DATA, WAKE, SUITES, OFF, PS, SIZES, DIMENSIONS, WORK, PAYLOAD, config, suite
 
 ROOT = Path(__file__).resolve().parents[1]
 MODES = {
@@ -56,16 +56,60 @@ def local_address(host):
 
 
 class Frames:
-    def __init__(self, host, run_id):
+    def __init__(self, host, run_id, expected=None, quick_ack=False, payload=0, save_flow=False):
         self.host = host
         self.run_id = run_id
         self.count = self.total = self.last_seq = self.invalid = 0
         self.clients = set()
+        self.expected = expected
+        self.quick_ack = quick_ack
+        self.arrivals = []
+        self.bad_jpeg = 0
+        self.payload = payload
+        self.valid_vectors = 0
+        self.magnitude = 0.0
+        self.fields = [] if save_flow and payload == 2 else None
+        if expected:
+            from PIL import Image
+            Image.preinit()
+            self.open_image = Image.open
 
     def frame(self, seq, jpeg):
-        if seq <= self.last_seq or not jpeg.startswith(b'\xff\xd8') or not jpeg.endswith(b'\xff\xd9'):
+        now = time.monotonic()
+        if seq <= self.last_seq:
             self.invalid += 1
             return
+        if self.payload:
+            if (self.payload == 1 or seq < 2 or len(jpeg) != (1024 if self.payload == 4 else 512)
+                    or (self.payload >= 3 and any(jpeg))):
+                self.invalid += 1
+                return
+            if self.payload == 2:
+                pairs = list(struct.iter_unpack('bb', jpeg))
+                if any((x == -128) != (y == -128) for x, y in pairs):
+                    self.invalid += 1
+                    return
+                for x, y in pairs:
+                    if x != -128:
+                        self.valid_vectors += 1
+                        self.magnitude += math.hypot(x, y) / 4
+                if self.fields is not None:
+                    self.fields.append(dict(seq=seq, xy_q4=pairs))
+        elif not jpeg.startswith(b'\xff\xd8') or not jpeg.endswith(b'\xff\xd9'):
+            self.invalid += 1
+            return
+        elif self.expected:
+            from io import BytesIO
+            try:
+                with self.open_image(BytesIO(jpeg), formats=['JPEG']) as image:
+                    if image.size != self.expected:
+                        raise ValueError('Unexpected JPEG dimensions')
+                    image.load()
+            except (OSError, ValueError, SyntaxError):
+                self.bad_jpeg += 1
+                self.invalid += 1
+                return
+        self.arrivals.append(now)
         self.count += 1
         self.total += len(jpeg)
         self.last_seq = seq
@@ -81,11 +125,14 @@ class Frames:
                 if key == self.run_id and not seq and not length:
                     writer.write(bytes([0x06]))
                     await writer.drain()
-                    return
+                    continue
                 if key != self.run_id or not 4 <= length <= 2_000_000:
                     self.invalid += 1
                     return
-                self.frame(seq, await reader.readexactly(length))
+                jpeg = await reader.readexactly(length)
+                if self.quick_ack and hasattr(socket, 'TCP_QUICKACK'):
+                    writer.get_extra_info('socket').setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 1)
+                self.frame(seq, jpeg)
         except asyncio.IncompleteReadError as exc:
             self.invalid += bool(exc.partial)
         except ConnectionError:
@@ -97,6 +144,18 @@ class Frames:
     def close(self):
         for writer in self.clients:
             writer.close()
+
+    async def pull(self, port, start):
+        while time.monotonic() < start:
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(self.host, port), min(1, start - time.monotonic()))
+            except (OSError, asyncio.TimeoutError):
+                await asyncio.sleep(.2)
+                continue
+            writer.write(struct.pack('<I', self.run_id))
+            await self.accept(reader, writer)
+            return
 
 
 async def request(client, host, path, payload=None):
@@ -129,14 +188,48 @@ def summarize(cfg, status, frames):
         reasons.append(status['failure'])
     if status['mode'] != mode or status['id'] != frames.run_id:
         reasons.append('wrong_run')
-    if mode >= 4 and mode != 13 and not status['captured']:
+    work, payload = cfg.get('work', 0), cfg.get('payload', 0)
+    if work == 1 and status['captured']:
+        reasons.append('unexpected_capture')
+    if work != 1 and mode >= 4 and mode != 13 and not status['captured']:
         reasons.append('no_frames_captured')
-    if (mode in WIFI_DATA or mode in (10, 12)) and not frames.count:
+    if work and (status['sent'] or frames.count):
+        reasons.append('unexpected_upload')
+    if not work and (mode in WIFI_DATA or mode in (10, 12)) and not frames.count:
         reasons.append('no_frames_received')
-    if status['sent'] != frames.count or status['jpeg_bytes'] != frames.total or frames.invalid:
+    if status['sent'] != frames.count or status.get('payload_bytes', status.get('jpeg_bytes')) != frames.total or frames.invalid:
         reasons.append('transfer_mismatch')
+    controls = {'work': 0, 'payload': 0, 'depth': 4, 'gate': 0, 'pm': 0}
+    if status.get('revision', 0) >= 8:
+        controls.update(active=0, batch=1, group=1)
+    if status.get('revision', 0) >= 7 and any(status.get(k) != cfg.get(k, default)
+                                             for k, default in controls.items()):
+        reasons.append('control_mismatch')
+    if status.get('revision', 0) >= 8 and mode == 8 and not work and cfg.get('pipe'):
+        sent = status.get('sent', 0)
+        # A capture group flushes even its first short motion batch. Count
+        # capture groups there, and payload batches for uniform acquisition.
+        n = status['captured'] if cfg.get('group', 1) > 1 and payload >= 2 and sent else sent
+        expected = math.ceil(n / cfg.get('batch', 1))
+        if status.get('bursts') != expected:
+            reasons.append('burst_count')
+    if status.get('oversize'):
+        reasons.append('oversize')
+    if payload == 2:
+        if status.get('flows') != status['captured'] - 1:
+            reasons.append('flow_count')
+        if frames.count and frames.valid_vectors != status.get('valid_vectors'):
+            reasons.append('flow_vector_mismatch')
+    if cfg.get('pm') and not status.get('sleep_us'):
+        reasons.append('sleep_unconfirmed')
     if status.get('cutoff'):
         reasons.append('transfer_at_deadline')
+    if status.get('queue_drops'):
+        reasons.append('queue_drop')
+    if frames.bad_jpeg:
+        reasons.append('jpeg_decode_or_size')
+    if cfg.get('phy') and status.get('tx_phy') != cfg['phy']:
+        reasons.append('ble_phy_mismatch')
     if status.get('ack_errors'):
         reasons.append('wifi_ack_timeout' if cfg.get('ps') == 3 else 'close_ack_timeout')
     if status['errors'] or status['missed']:
@@ -147,31 +240,40 @@ def summarize(cfg, status, frames):
         target = cfg['sensor'] / 1000
         if vsync_fps is None or abs(vsync_fps - target) > max(1.1/duration, target * .05):
             reasons.append('sensor_rate_mismatch')
-    if mode in (7, 8, 10, 12) and not cfg.get('kbps') and frames.count < math.floor(duration*1000/cfg['period']):
+    if not work and mode in (7, 8, 10, 12) and not cfg.get('kbps') and frames.count < (
+            math.floor(duration*1000/cfg['period']) - int(payload >= 2)):
         reasons.append('below_send_target')
     if cfg.get('kbps') and frames.total > cfg['kbps'] * duration * 125:
         reasons.append('over_budget')
-    if mode == 15 and status['captured'] < math.floor(duration*1000/cfg['period']):
+    if (mode == 15 or work == 2) and work != 1 and status['captured'] < math.floor(duration*1000/cfg['period']):
         reasons.append('below_capture_target')
     if cfg.get('interval') and cfg['interval'] != status.get('interval_units', 0) * 1.25:
         reasons.append('ble_interval_mismatch')
-    return dict(config=cfg, device=status, received=frames.count, received_bytes=frames.total,
-                sensor_fps=vsync_fps, jpeg_bytes_mean=frames.total/frames.count if frames.count else None,
+    result = dict(config=cfg, device=status, received=frames.count, received_bytes=frames.total,
+                sensor_fps=vsync_fps, jpeg_bytes_mean=frames.total/frames.count if frames.count and not payload else None,
                 invalid=frames.invalid, read_fps=status['captured']/duration,
-                receive_fps=frames.count/duration, jpeg_mbps=frames.total*8/duration/1e6,
+                receive_fps=frames.count/duration, jpeg_mbps=0 if payload else frames.total*8/duration/1e6,
                 issues=reasons)
+    if frames.valid_vectors:
+        result['flow_mean_px'] = frames.magnitude / frames.valid_vectors
+    if frames.fields is not None:
+        result['flow_fields'] = frames.fields
+    return result
 
 
 async def measure(client, args, cfg):
     mode = cfg['mode']
     run_id = secrets.randbelow(2147483647) + 1
-    frames = Frames(args.host, run_id)
-    port = 0
+    verify = mode in (8, 10) and cfg.get('off') == 3
+    payload = cfg.get('payload', 0)
+    frames = Frames(args.host, run_id, DIMENSIONS[cfg['vga']] if verify and not payload else None,
+                    cfg.get('pipe'), payload, args.save_flow)
+    port = (args.port or 18090) if cfg.get('pull') else 0
     monitor = None
     stop = asyncio.Event()
     ble_task = None
     async with AsyncExitStack() as stack:
-        if mode in WIFI_DATA:
+        if mode in WIFI_DATA and not cfg.get('pull'):
             server = await asyncio.start_server(frames.accept, local_address(args.host), args.port)
             port = server.sockets[0].getsockname()[1]
             await stack.enter_async_context(server)
@@ -202,6 +304,10 @@ async def measure(client, args, cfg):
         # Keep the receiver live until the maximum possible offset has elapsed.
         aligned = mode in (7, 12) and cfg.get('sensor',0) * cfg['period'] == 1_000_000
         extra = cfg['period']/1000 + .2 if aligned else 0
+        if cfg.get('pull'):
+            stream = asyncio.create_task(frames.pull(port, start))
+            stack.push_async_callback(asyncio.wait_for, stream, 2)
+            stack.callback(frames.close)
         if mode in BLE:
             ble_task = asyncio.create_task(receive(f'PowerBench-{run_id:08x}', mode != 3,
                                                    stop, frames.frame))
@@ -224,6 +330,17 @@ async def measure(client, args, cfg):
     start += offset
     end += offset
     result = summarize(cfg, status, frames)
+    if verify and not cfg.get('work'):
+        if not payload:
+            result['decoded'] = frames.count
+            result['bad_jpeg'] = frames.bad_jpeg
+        result['late_frames'] = sum(t > end for t in frames.arrivals)
+        if frames.arrivals:
+            result['last_arrival_vs_end_ms'] = round((frames.arrivals[-1] - end) * 1000, 2)
+        if result['late_frames']:
+            result['issues'].append('late_frames')
+        result['max_gap_ms'] = round(1000 * max((b-a for a, b in zip(
+            frames.arrivals, frames.arrivals[1:])), default=0), 2)
     result['start_epoch_s'] = wall + (start - t0)
     result['ack_ms'] = round((t1 - t0)*1000, 2)
     if monitor:
@@ -251,8 +368,10 @@ async def main(args, configs):
             raise RuntimeError('Incompatible firmware or active OTA window')
         if args.action == 'ota':
             from .ota import update
-            await update(client, args.host, status, request, secret, local_address)
+            await update(client, args.host, status, request, secret, local_address, args.pm_build)
             return
+        total = len(configs)
+        configs = configs[args.start_case-1:args.end_case]
         if status.get('revision', 1) < 2:
             raise RuntimeError('Upgrade PowerBench with ota before running new profiles')
         if status.get('revision', 1) < 3 and any(
@@ -262,12 +381,30 @@ async def main(args, configs):
             raise RuntimeError('Upgrade PowerBench to revision 3 with ota before using eco controls')
         if status.get('revision', 1) < 4 and any(c['ps'] == 3 for c in configs):
             raise RuntimeError('Upgrade PowerBench to revision 4 with ota before using burst')
+        if status.get('revision', 1) < 5 and any(
+                c['pipe'] or c['phy'] or c['vga'] == 3 for c in configs):
+            raise RuntimeError('Upgrade PowerBench to revision 5 for pipeline, 2M PHY or 384x384')
+        if status.get('revision', 1) < 6 and any(c['pull'] for c in configs):
+            raise RuntimeError('Upgrade PowerBench to revision 6 for WiFi pull mode')
+        if status.get('revision', 1) < 7 and any(
+                c['work'] or c['payload'] or c['gate'] or c['pm'] or c['depth'] != 4 for c in configs):
+            raise RuntimeError('PowerBench revision 7 is required')
+        if status.get('revision', 1) < 8 and any(
+                c.get('active') or c.get('batch', 1) != 1 or c.get('group', 1) != 1 for c in configs):
+            raise RuntimeError('PowerBench revision 8 is required for active, batch or group')
+        if any(c['pm'] for c in configs) and not status.get('pm_available'):
+            raise RuntimeError('Automatic Light Sleep requires the PM + tickless IDF build')
+        if any(c.get('active') for c in configs):
+            if not status.get('pm_available'):
+                raise RuntimeError('WiFi active time requires the PM + tickless IDF build')
+            if not status.get('active_available'):
+                raise RuntimeError('WiFi active time requires active_available firmware')
         output = Path(args.output)
         output.parent.mkdir(exist_ok=True, parents=True)
         print(f'Results: {output}', flush=True)
         with output.open('a', encoding='utf8') as file:
-            for index, cfg in enumerate(configs, 1):
-                print(f"[{index}/{len(configs)}] {cfg}", flush=True)
+            for index, cfg in enumerate(configs, args.start_case):
+                print(f"[{index}/{total}] {cfg}", flush=True)
                 row = {'time': datetime.now().astimezone().isoformat(), 'host': args.host,
                        'config': cfg, 'case': index, 'suite': args.action if args.action == 'run' else args.modes[0]}
                 try:
@@ -277,7 +414,8 @@ async def main(args, configs):
                     raise
                 finally:
                     print(json.dumps(row, ensure_ascii=False), file=file, flush=True)
-                    print(json.dumps(row, ensure_ascii=False), flush=True)
+                    print(json.dumps({k: v for k, v in row.items() if k != 'flow_fields'},
+                                     ensure_ascii=False), flush=True)
                 if row['issues'] and not args.keep_going:
                     raise RuntimeError('Check issues before continuing, or use --keep-going')
 
@@ -310,10 +448,28 @@ def cli():
     p.add_argument('--xclk-mhz', type=int, choices=[10,16,20], default=20)
     p.add_argument('--pll-div', type=int, choices=[1,2], default=1)
     p.add_argument('--ble-gap-ms', type=int, choices=range(11), default=4, help='0 uses queue backpressure')
+    p.add_argument('--pipeline', action='store_true', help='B8/B10 retain, asynchronous PSRAM queue')
+    p.add_argument('--queue-depth', type=int, choices=range(1,17), default=4)
+    p.add_argument('--wifi-active-ms', type=int, default=0,
+                   help='B8 min/max WiFi active time in ms (0 SDK default, 8..60 explicit)')
+    p.add_argument('--batch-frames', type=int, choices=range(1,17), default=1,
+                   help='B8 retain pipeline upload batch size')
+    p.add_argument('--group-frames', type=int, choices=range(1,17), default=1,
+                   help='B8/B15 retain clustered capture size')
+    p.add_argument('--work', choices=WORK, default='full', help='standby = no capture, connected = no upload')
+    p.add_argument('--payload', choices=PAYLOAD, default='jpeg')
+    p.add_argument('--save-flow', action='store_true', help='Include received 16x16 vectors in JSONL')
+    p.add_argument('--gate-xclk', action='store_true')
+    p.add_argument('--auto-sleep', action='store_true')
+    p.add_argument('--pm-build', action='store_true', help='ota only: use firmware/idf build')
+    p.add_argument('--start-case', type=int, default=1)
+    p.add_argument('--end-case', type=int)
+    p.add_argument('--ble-phy', type=int, choices=(0, 2), default=0, help='0 auto, 2 request 2M PHY and DLE')
     p.add_argument('--ble-interval-ms', type=int, choices=[0, *range(10,101,5)], default=0)
     p.add_argument('--mic', action=argparse.BooleanOptionalAction, default=False)
     p.add_argument('--tx-dbm', type=float, choices=[2, 5, 7, 8.5, 11, 13, 15, 17, 18.5, 19, 19.5], default=19.5)
     p.add_argument('--port', type=int, default=0, help='Local TCP port, 0 for automatic')
+    p.add_argument('--wifi-pull', action='store_true', help='B8 PC initiates TCP to ESP32 (default port 18090)')
     p.add_argument('--ppk', help='PPK2 data port, optional, already configured')
     p.add_argument('--voltage', type=float, help='Measured supply voltage in volts')
     p.add_argument('--output', default=datetime.now().strftime('power-results/%Y%m%d-%H%M%S.jsonl'))
@@ -326,6 +482,8 @@ def cli():
         return
     try:
         args.host = str(ipaddress.IPv4Address(args.host))
+        if args.pm_build and args.action != 'ota':
+            p.error('--pm-build requires ota')
         if args.action == 'sweep' and (len(args.modes) != 1 or args.modes[0] not in SUITES):
             p.error('sweep requires one of: ' + ', '.join(SUITES))
         if (args.action in ('run','sweep')) != bool(args.modes):
@@ -344,8 +502,11 @@ def cli():
             p.error('--ppk requires --voltage V')
         configs = (suite(args, args.modes[0]) if args.action == 'sweep'
                    else [config(args, label) for label in modes])
+        if args.action in ('sweep', 'run') and not 1 <= args.start_case <= (
+                len(configs) if args.end_case is None else args.end_case) <= len(configs):
+            p.error('Check case range')
         if args.dry_run:
-            print(json.dumps(configs))
+            print(json.dumps(configs[args.start_case-1:args.end_case]))
             return
         asyncio.run(main(args, configs))
     except (ValueError, RuntimeError, OSError, ImportError, aiohttp.ClientError) as exc:

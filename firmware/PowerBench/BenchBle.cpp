@@ -1,6 +1,7 @@
 #include "BenchBle.h"
 #include <BLEDevice.h>
 #include <BLEServer.h>
+#include <esp_bt.h>
 #include <atomic>
 #include <nimble/nimble_port.h>
 
@@ -41,8 +42,18 @@ bool benchBleReady(bool requireNotify) {
   return server && server->getConnectedCount() == 1 && (!requireNotify || subscriber >= 0);
 }
 
-void benchBleConfigure(int gapMs, int intervalMs) {
+void benchBleConfigure(int gapMs, int intervalMs, int phy, int &phyRc, int &dleRc) {
   gap = gapMs;
+  if (phy == 2) {
+    // Let the central finish its initial connection procedures before requesting 2M.
+    delay(300);
+    int conn = subscriber.load();
+    dleRc = ble_gap_set_data_len(conn, 251, 2120);
+    delay(200);
+    phyRc = ble_gap_set_prefered_le_phy(conn, BLE_GAP_LE_PHY_2M_MASK,
+                                       BLE_GAP_LE_PHY_2M_MASK, 0);
+    delay(300);
+  }
   if (!intervalMs) return;
   ble_gap_upd_params p{};
   p.itvl_min = p.itvl_max = intervalMs * 4 / 5;  // 1.25 ms units
@@ -51,17 +62,22 @@ void benchBleConfigure(int gapMs, int intervalMs) {
   ble_gap_update_params(subscriber.load(), &p);
 }
 
-void benchBleStats(int &mtu, int &intervalUnits, uint32_t &retryCount) {
+void benchBleStats(int &mtu, int &intervalUnits, uint32_t &retryCount, int &txPhy, int &rxPhy) {
   ble_gap_conn_desc d{};
   int conn = subscriber.load();
   if (conn >= 0 && !ble_gap_conn_find(conn, &d)) {
     mtu = ble_att_mtu(conn);
     intervalUnits = d.conn_itvl;
+    uint8_t tx, rx;
+    if (!ble_gap_read_le_phy(conn, &tx, &rx)) {
+      txPhy = tx;
+      rxPhy = rx;
+    }
   }
   retryCount = retries;
 }
 
-bool benchBleSend(const uint8_t *data, size_t len, uint32_t seq, uint32_t deadline) {
+static bool sendChunks(const uint8_t *data, size_t len, uint32_t seq, uint32_t deadline) {
   uint8_t chunk[244];
   uint32_t offset = 0;
   // Back off only when the stack has no buffers. Reset after a successful chunk.
@@ -95,6 +111,18 @@ bool benchBleSend(const uint8_t *data, size_t len, uint32_t seq, uint32_t deadli
     if (gap) delay(gap);
   }
   return offset == len;
+}
+
+bool benchBleSend(const uint8_t *data, size_t len, uint32_t seq, uint32_t deadline) {
+#if CONFIG_BT_CTRL_MODEM_SLEEP
+  // Keep the controller up for one frame, not one wakeup per notification.
+  if (esp_bt_sleep_disable() != ESP_OK) return false;
+  if (esp_bt_controller_is_sleeping()) esp_bt_controller_wakeup_request();
+  bool ok = sendChunks(data, len, seq, deadline);
+  return esp_bt_sleep_enable() == ESP_OK && ok;
+#else
+  return sendChunks(data, len, seq, deadline);
+#endif
 }
 
 void benchBleEnd() {

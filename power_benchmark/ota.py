@@ -9,10 +9,16 @@ import time
 import aiohttp
 
 
-async def update(client, host, status, request, secret, local_address):
+async def update(client, host, status, request, secret, local_address, pm_build=False):
     core = Path.home()/'.arduino15/packages/esp32/hardware/esp32/3.3.10-cn'
     path = Path(os.getenv('ESPOTA', core/'tools/espota.py'))
-    app = Path(__file__).resolve().parents[1]/'build/power/PowerBench.ino.bin'
+    build = Path(__file__).resolve().parents[1]/'build'
+    app = build/'power/PowerBench.ino.bin'
+    if pm_build:
+        app = build/'pm/build/PowerBench.bin'
+        if ((build/'power/PowerBench.ino.partitions.bin').read_bytes() !=
+                (app.parent/'partition_table/partition-table.bin').read_bytes()):
+            raise RuntimeError('PM partition layout differs from PowerBench')
     if not path.is_file() or not app.is_file():
         raise RuntimeError('Check ESPOTA and run bash firmware/build.sh first')
     if not 0 < app.stat().st_size <= 0x330000:
@@ -35,6 +41,8 @@ async def update(client, host, status, request, secret, local_address):
         except (aiohttp.ClientConnectionError, asyncio.TimeoutError):
             continue
         if not after['ota'] and after['slot'] != status['slot'] and after['protocol'] == 1:
+            if pm_build and not after.get('pm_available'):
+                raise RuntimeError('New slot booted without power management')
             print(f"OTA verified: {status['slot']} -> {after['slot']}, {after['build']}")
             return
     raise RuntimeError('Could not confirm boot into the new OTA slot')

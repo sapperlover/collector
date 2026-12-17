@@ -6,11 +6,23 @@
 #include <esp_wifi.h>
 #include <esp_timer.h>
 #include <esp_ota_ops.h>
+#include <esp_pm.h>
+#if CONFIG_ESP_SLEEP_DEBUG
+#include <esp_private/esp_sleep_internal.h>
+#include <soc/rtc_cntl_reg.h>
+#endif
+#if CONFIG_PM_ENABLE && CONFIG_ESP_SLEEP_DEBUG && CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION == ESP_IDF_VERSION_VAL(5, 5, 4)
+#include <esp_private/wifi.h>
+#define BENCH_WIFI_TIMING 1
+#else
+#define BENCH_WIFI_TIMING 0
+#endif
 #include <sys/time.h>
 #include <lwip/sockets.h>
 
 #include "Hardware.h"
 #include "BenchBle.h"
+#include "SparseFlow.h"
 #include "secrets.h"
 
 namespace {
@@ -18,7 +30,10 @@ WebServer api(80);
 NetworkClient sink;
 bool pending, maintenance;
 uint32_t maintenanceEnd;
-constexpr uint32_t version = 1;
+constexpr unsigned version = 1;
+enum Work { Full, Standby, Connected };
+enum Payload { Jpeg, Gray, Flow, Dummy512, Dummy1024 };
+constexpr int maxDepth = 16;
 
 struct Run {
   int mode, seconds, period, mic, powerSave, tx, vga, quality, threshold, port;
@@ -33,9 +48,58 @@ struct Run {
   uint32_t gateMs, idleMs, alignMs;
   int xclk, pllDiv, listen, gap, interval, mtu, intervalUnits;
   uint32_t retries, sendMs, maxSendMs, stale, activeMs;
+  int pipe, pull, phy, txPhy, rxPhy, phyRc, dleRc;
+  uint32_t queueDrops, queuePeak, queueWaitMs, connections;
+  int work, payload, depth, gate, autoSleep;
+  uint32_t oversize, flows, validVectors, maxFlowUs, rejected;
+  uint64_t flowUs, sleepUs;
+  int active, batch, group, rssiStart, rssiEnd, rejectCode;
+  uint32_t bursts, rejectMask, triggers;
+  uint32_t minCaptureGap, maxCaptureGap;
 };
 // All experiments return via timer wake. No experiment writes NVS.
 RTC_DATA_ATTR Run run;
+
+// Only advertise automatic sleep on SDKs which actually implement it.
+#if CONFIG_PM_ENABLE && CONFIG_FREERTOS_USE_TICKLESS_IDLE && CONFIG_PM_LIGHT_SLEEP_CALLBACKS && CONFIG_ESP_SLEEP_DEBUG
+constexpr bool pmAvailable = true;
+esp_pm_lock_handle_t cpuLock;
+esp_sleep_context_t sleepContext{};
+esp_err_t IRAM_ATTR slept(int64_t us, void *) {
+  // IDF also invokes exit_cb after a rejected request. Count only real wakes.
+  if (us > 0) {
+    if (sleepContext.sleep_request_result == ESP_OK) {
+      ++run.sleeps;
+      run.sleepUs += us;
+    } else {
+      ++run.rejected;
+      run.rejectCode = sleepContext.sleep_request_result;
+      run.triggers = sleepContext.wakeup_triggers;
+      if (run.rejectCode == ESP_ERR_SLEEP_REJECT)
+        run.rejectMask |= REG_READ(RTC_CNTL_SLP_REJECT_CAUSE_REG);
+    }
+    sleepContext.sleep_request_result = ESP_FAIL;
+  }
+  return ESP_OK;
+}
+bool startPm() {
+  esp_pm_config_t cfg{};
+  cfg.max_freq_mhz = run.cpu;
+  cfg.min_freq_mhz = run.idle;
+  cfg.light_sleep_enable = true;
+  if (esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "capture", &cpuLock) != ESP_OK ||
+      esp_pm_lock_acquire(cpuLock) != ESP_OK || esp_pm_configure(&cfg) != ESP_OK) return false;
+  sleepContext.sleep_request_result = ESP_FAIL;
+  esp_sleep_set_sleep_context(&sleepContext);
+  esp_pm_sleep_cbs_register_config_t cb{};
+  cb.exit_cb = slept;
+  if (esp_pm_light_sleep_register_cbs(&cb) != ESP_OK) return false;
+  return true;
+}
+#else
+constexpr bool pmAvailable = false;
+bool startPm() { return false; }
+#endif
 
 bool bleMode() { return run.mode == 3 || run.mode == 10 || run.mode == 12 || run.mode == 16; }
 bool framePaced() {
@@ -51,13 +115,19 @@ int64_t nowMs() {
   return t.tv_sec * 1000LL + t.tv_usec / 1000;
 }
 bool clockMHz(int mhz) {
+#if CONFIG_PM_ENABLE && CONFIG_FREERTOS_USE_TICKLESS_IDLE && CONFIG_PM_LIGHT_SLEEP_CALLBACKS && CONFIG_ESP_SLEEP_DEBUG
+  if (run.autoSleep && cpuLock)
+    return (mhz == run.cpu ? esp_pm_lock_acquire(cpuLock) : esp_pm_lock_release(cpuLock)) == ESP_OK;
+#endif
   return setCpuFrequencyMhz(mhz) && getCpuFrequencyMhz() == (uint32_t)mhz;
 }
 void waitUntil(int64_t when) {
   while (true) {
     int64_t left = when - nowMs();
     if (left <= 0) return;
-    delay(left > 50 ? 50 : left);
+    // Let tickless idle cover the entire inter-frame gap. The WiFi and BLE
+    // controllers schedule their own earlier wake-ups as needed.
+    delay(run.autoSleep ? left : min<int64_t>(left, 50));
   }
 }
 bool wifiSettings() {
@@ -108,13 +178,15 @@ void stopWifi() {
   esp_sleep_enable_timer_wakeup((left > 10 ? left : 10) * 1000ULL);
   esp_deep_sleep_start();
 }
+void joinSender();
 [[noreturn]] void finish(const char *error = nullptr) {
+  joinSender();
   if (error) strlcpy(run.failure, error, sizeof(run.failure));
   run.resume = false;
   if (!cameraOff(run.off == 3) && !error) strlcpy(run.failure, "camera_stop", sizeof(run.failure));
   micOff();
   if (bleMode()) {
-    benchBleStats(run.mtu, run.intervalUnits, run.retries);
+    benchBleStats(run.mtu, run.intervalUnits, run.retries, run.txPhy, run.rxPhy);
     benchBleEnd();
   }
   stopWifi();
@@ -136,33 +208,189 @@ bool connectSink(int64_t until) {
   int64_t left = until - nowMs();
   if (left <= 0) return false;
   if (!sink.connected()) {
+    if (run.pull) return false;
     if (!sink.connect(IPAddress(run.peer), run.port, left > 2000 ? 2000 : left)) return false;
     sink.setNoDelay(true);
+    ++run.connections;
   }
   return true;
 }
-bool wifiFrame(camera_fb_t *frame, int64_t until) {
+// In pull mode the PC establishes the stream during preparation. Accept only
+// the control peer with the same run ID, and close the listener before START.
+bool acceptSink() {
+  NetworkServer server(run.port, 1);
+  server.begin();
+  while (server && nowMs() < run.start) {
+    NetworkClient client = server.accept();
+    if (!client) { delay(10); continue; }
+    if ((uint32_t)client.remoteIP() == run.peer) {
+      int64_t deadline = min(run.start, nowMs() + 500);
+      while (client.available() < 4 && nowMs() < deadline) delay(2);
+      uint32_t id;
+      if (client.available() >= 4 && client.read((uint8_t *)&id, 4) == 4 && id == run.id) {
+        sink = client;
+        sink.setNoDelay(true);
+        ++run.connections;
+        return true;
+      }
+    }
+    client.stop();
+  }
+  return false;
+}
+bool wifiFrame(camera_fb_t *frame, uint32_t seq, int64_t until) {
   if (!connectSink(until)) return false;
   // ESP32-S3 is little endian. One run id per frame, even across B9 reboots.
-  uint32_t header[] = {run.id, run.captured, (uint32_t)frame->len};
+  uint32_t header[] = {run.id, seq, (uint32_t)frame->len};
+  if (run.pipe) {
+    // Sender slots reserve the prefix so TCP gets a single contiguous write.
+    uint8_t *start = frame->buf - sizeof(header);
+    memcpy(start, header, sizeof(header));
+    if (sendBytes(start, frame->len + sizeof(header), until)) return true;
+    sink.stop();
+    return false;
+  }
   if (sendBytes((uint8_t *)header, sizeof(header), until) &&
       sendBytes(frame->buf, frame->len, until)) return true;
   sink.stop();  // A partial frame must never prefix the next one.
   return false;
 }
 
-bool sendWifi(camera_fb_t *frame, int64_t until) {
-  if (run.powerSave != 3) return wifiFrame(frame, until + 150);
+bool sendWifi(camera_fb_t *frame, uint32_t seq, int64_t until) {
+  if (run.powerSave != 3) return wifiFrame(frame, seq, until + (run.pipe ? 0 : 150));
   if (!WiFi.setSleep(WIFI_PS_NONE)) return false;
-  bool delivered = wifiFrame(frame, until) && confirmBurst(until);
+  bool delivered = wifiFrame(frame, seq, until) && confirmBurst(until);
   // Drop late ACKs with this socket so the next burst cannot consume them.
   if (!delivered) sink.stop();
   return WiFi.setSleep(WIFI_PS_MIN_MODEM) && delivered;
 }
 
+// The producer owns the camera and CPU clock. Only the worker touches the
+// transport and transmission counters until joinSender() completes.
+constexpr size_t maxJpeg = 128 * 1024;
+struct Packet {
+  camera_fb_t frame;
+  uint32_t seq, queued;
+} slots[maxDepth];
+QueueHandle_t readyQ, freeQ;
+SemaphoreHandle_t returned, joined;
+bool senderLive;
+uint32_t workerErrors, workerCutoff;
+// Only the producer accesses staged slots. They can stay in PSRAM while
+// asleep. The worker sees only complete batches or the final short batch.
+Packet *staged[maxDepth];
+int stagedCount;
+
+void flushBatch() {
+  if (!stagedCount) return;
+  if (run.mode == 8) ++run.bursts;
+  for (int i = 0; i < stagedCount; ++i)
+    xQueueSend(readyQ, &staged[i], portMAX_DELAY);
+  stagedCount = 0;
+}
+
+void transmit(camera_fb_t *fb, uint32_t seq, int64_t until, uint32_t &errors, uint32_t &cutoff) {
+  int64_t left = until - nowMs();
+  uint32_t before = millis();
+  bool ok = left > 0 && (bleMode()
+      ? benchBleSend(fb->buf, fb->len, seq, millis() + (uint32_t)left)
+      : sendWifi(fb, seq, until));
+  uint32_t elapsed = millis() - before;
+  run.sendMs += elapsed;
+  run.maxSendMs = max(run.maxSendMs, elapsed);
+  if (ok) { ++run.sent; run.bytes += fb->len; }
+  else if (nowMs() >= until) ++cutoff;
+  else ++errors;
+}
+
+void senderTask(void *) {
+  Packet *packet;
+  while (xQueueReceive(readyQ, &packet, portMAX_DELAY) == pdTRUE && packet) {
+    run.queueWaitMs = max(run.queueWaitMs, (uint32_t)(millis() - packet->queued));
+    transmit(&packet->frame, packet->seq, run.finish, workerErrors, workerCutoff);
+    xQueueSend(freeQ, &packet, portMAX_DELAY);
+    xSemaphoreGive(returned);
+  }
+  xSemaphoreGive(joined);
+  vTaskDelete(nullptr);
+}
+
+bool startSender() {
+  readyQ = xQueueCreate(run.depth, sizeof(Packet *));
+  freeQ = xQueueCreate(run.depth, sizeof(Packet *));
+  joined = xSemaphoreCreateBinary();
+  returned = xSemaphoreCreateBinary();
+  if (!readyQ || !freeQ || !joined || !returned) return false;
+  for (int i = 0; i < run.depth; ++i) {
+    auto &slot = slots[i];
+    auto storage = (uint8_t *)ps_malloc((run.payload ? 1024 : maxJpeg) + 12);
+    if (!storage) return false;
+    slot.frame.buf = storage + 12;
+    Packet *packet = &slot;
+    xQueueSend(freeQ, &packet, 0);
+  }
+  senderLive = xTaskCreate(senderTask, "jpeg_tx", 6144, nullptr, 2, nullptr) == pdPASS;
+  return senderLive;
+}
+
+void joinSender() {
+  if (!senderLive) return;
+  flushBatch();
+  Packet *stop = nullptr;
+  xQueueSend(readyQ, &stop, portMAX_DELAY);
+  xSemaphoreTake(joined, portMAX_DELAY);
+  senderLive = false;
+  run.errors += workerErrors;
+  run.cutoff += workerCutoff;
+  // Each experiment terminates in timer sleep, which releases the pool.
+}
+
+void enqueue(camera_fb_t *fb) {
+  Packet *packet;
+  if (fb->len > (run.payload ? 1024 : maxJpeg)) { ++run.oversize; return; }
+  if (xQueueReceive(freeQ, &packet, 0) != pdTRUE) {
+    ++run.queueDrops;
+    return;
+  }
+  memcpy(packet->frame.buf, fb->buf, fb->len);
+  packet->frame.len = fb->len;
+  packet->seq = run.captured;
+  packet->queued = millis();
+  run.queuePeak = max(run.queuePeak, (uint32_t)(run.depth - uxQueueMessagesWaiting(freeQ)));
+  staged[stagedCount++] = packet;
+  if (stagedCount == run.batch) flushBatch();
+}
+
+// A pair of successive gray frames yields one motion packet. Never fabricate
+// a field for the first frame. Dummy controls use the same N-1 schedule.
+uint8_t *previous;
+int8_t vectorData[1024];
+bool motionPacket(camera_fb_t *fb, camera_fb_t &out) {
+  if (fb->format != PIXFORMAT_GRAYSCALE || fb->width != 128 || fb->height != 128 ||
+      fb->len != 128 * 128) {
+    esp_camera_fb_return(fb);
+    finish("bad_gray_frame");
+  }
+  if (run.payload == Flow && run.captured > 1) {
+    int64_t begin = esp_timer_get_time();
+    int valid = sparseFlow128(previous, fb->buf, vectorData);
+    uint32_t us = esp_timer_get_time() - begin;
+    run.flowUs += us;
+    run.maxFlowUs = max(run.maxFlowUs, us);
+    ++run.flows;
+    run.validVectors += valid;
+  }
+  memcpy(previous, fb->buf, fb->len);
+  if (run.payload == Gray) return false;
+  out.buf = (uint8_t *)vectorData;
+  out.len = run.payload == Dummy1024 ? 1024 : 512;
+  return run.captured > 1;
+}
+
 void grab(bool sendIt, int64_t until) {
   bool retain = run.off == 3;
   int64_t resumeUs = esp_timer_get_time();
+  if (run.gate && !cameraClock(true)) finish("clock_resume");
   if (retain && !cameraStandby(false)) finish("camera_resume");
   camera_fb_t *fb = esp_camera_fb_get();
   // First DMA buffer timestamp is since boot. Reject stale queued images.
@@ -172,7 +400,7 @@ void grab(bool sendIt, int64_t until) {
     fb = nowMs() < until ? esp_camera_fb_get() : nullptr;
   }
   if (retain) {
-    bool stopped = cameraStandby(true);
+    bool stopped = cameraStandby(true) && (!run.gate || cameraClock(false));
     run.activeMs += (esp_timer_get_time() - resumeUs) / 1000;
     if (!stopped) {
       if (fb) esp_camera_fb_return(fb);
@@ -181,6 +409,16 @@ void grab(bool sendIt, int64_t until) {
   }
   if (!fb) { ++run.errors; return; }
   if (nowMs() >= until) { esp_camera_fb_return(fb); return; }
+  if (retain) {
+    static uint32_t lastCapture;
+    uint32_t current = millis();
+    if (run.captured) {
+      uint32_t gap = current - lastCapture;
+      if (run.captured == 1 || gap < run.minCaptureGap) run.minCaptureGap = gap;
+      run.maxCaptureGap = max(run.maxCaptureGap, gap);
+    }
+    lastCapture = current;
+  }
   ++run.captured;
   if (run.mode == 7 || run.mode == 12) {
     // Schedule by frame availability, not by the time fb_get started waiting.
@@ -214,18 +452,12 @@ void grab(bool sendIt, int64_t until) {
       sendIt = false;
     }
   }
-  if (sendIt) {
-    int64_t left = until - nowMs();
-    uint32_t before = millis();
-    bool ok = left > 0 && (bleMode()
-        ? benchBleSend(fb->buf, fb->len, run.captured, millis() + (uint32_t)left)
-        : sendWifi(fb, until));
-    uint32_t elapsed = millis() - before;
-    run.sendMs += elapsed;
-    run.maxSendMs = max(run.maxSendMs, elapsed);
-    if (ok) { ++run.sent; run.bytes += fb->len; }
-    else if (nowMs() >= until) ++run.cutoff;
-    else ++run.errors;
+  camera_fb_t motion{};
+  if (run.payload && !motionPacket(fb, motion)) sendIt = false;
+  if (sendIt && run.work == Full) {
+    auto *packet = run.payload ? &motion : fb;
+    if (senderLive) enqueue(packet);
+    else transmit(packet, run.captured, until, run.errors, run.cutoff);
   }
   esp_camera_fb_return(fb);
 }
@@ -274,7 +506,7 @@ void lightUntil(int64_t when) {
 }
 
 void experiment() {
-  delay(100);  // let the HTTP acknowledgement leave before radio shutdown
+  delay(wifiMode() && !wakeMode() ? 100 : 650);  // allow a delayed ACK before disabling WiFi
   api.stop();
   if (!clockMHz(run.cpu)) finish("cpu_clock");
   if (!wifiMode() || wakeMode()) {
@@ -295,18 +527,30 @@ void experiment() {
   }
   if (run.mic && !wakeMode() && !micOn()) finish("mic_init");
   if ((continuous() || run.off == 3) &&
-      !cameraOn(run.vga, run.quality, continuous(), run.xclk, run.pllDiv)) finish("camera_init");
+      !cameraOn(run.vga, run.quality, continuous(), run.xclk, run.pllDiv, run.payload != Jpeg)) finish("camera_init");
   if (run.off == 3 && !cameraStandby(true)) finish("camera_standby");
+  if (run.gate && !cameraClock(false)) finish("clock_gate");
+  if (run.payload != Jpeg) {
+    previous = (uint8_t *)ps_malloc(128 * 128);
+    if (!previous) finish("motion_memory");
+  }
   if (continuous() && !prepareTiming(run.sensor, run.xclk, run.pllDiv, run.hts, run.vts)) finish("sensor_timing");
   // Persistent connections are established in the preparation window, just
   // like BLE. Duty-cycled B9/B14 still pay every reconnection in the window.
-  if (wifiData() && !wakeMode() && !connectSink(run.start)) finish("tcp_setup");
+  if (wifiData() && !wakeMode() && !(run.pull ? acceptSink() : connectSink(run.start))) finish("tcp_setup");
   if (run.mode == 11 && !prepareSelector(run.vga)) finish("selector_init");
   if (bleMode() && run.mode != 3) {
     while (!benchBleReady(true) && nowMs() < run.start) delay(20);
     if (!benchBleReady(true)) finish("ble_not_ready");
-    benchBleConfigure(run.gap, run.interval);
+    benchBleConfigure(run.gap, run.interval, run.phy, run.phyRc, run.dleRc);
   }
+  if (run.pipe && !startSender()) finish("sender_init");
+  if (run.autoSleep && !startPm()) finish("pm_init");
+#if BENCH_WIFI_TIMING
+  // Same units and setter as IDF 5.5.4 wifi_init.c. No readback API.
+  if (run.active) esp_wifi_set_sleep_min_active_time(run.active * 1000U);
+#endif
+  if (run.mode == 8) run.rssiStart = WiFi.RSSI();
   if (nowMs() > run.start) finish("setup_overrun");
   waitUntil(run.start);
   if (run.mode == 0) { ++run.sleeps; sleepUntil(run.finish); }
@@ -338,11 +582,19 @@ void experiment() {
   while (nowMs() < run.finish) {
     if (wifiMode() && !WiFi.isConnected()) finish("wifi_lost");
     if (bleMode() && !benchBleReady(run.mode != 3)) finish("ble_lost");
-    if (run.mode < 4) { delay(10); continue; }
+    if (run.work != Full && run.mode == 8 && !sink.connected()) finish("tcp_lost");
+    if (run.mode < 4 || run.work == Standby) { delay(10); continue; }
     bool cold = run.mode == 8 || run.mode == 10 || run.mode == 15;
     bool due = cold && nowMs() >= run.next;
     if (cold && !due) {
       int64_t until = min(run.next, run.finish);
+      if (senderLive && run.idle != run.cpu) {
+        while (uxQueueMessagesWaiting(freeQ) + stagedCount != run.depth) {
+          int64_t left = until - nowMs();
+          if (left <= 0) break;
+          xSemaphoreTake(returned, pdMS_TO_TICKS(left));
+        }
+      }
       if (run.idle != run.cpu && until - nowMs() > 5) {
         if (!clockMHz(run.idle)) finish("idle_clock");
         uint32_t before = millis();
@@ -360,17 +612,28 @@ void experiment() {
     if (continuous() && run.sensor && run.finish - nowMs() <= 1100000 / run.sensor &&
         !esp_camera_available_frames()) { delay(5); continue; }
     if (cold && run.off != 3 && !cameraOn(run.vga, run.quality, false, run.xclk, run.pllDiv)) finish("camera_init");
-    grab(run.mode == 6 || (due && run.mode != 15), run.finish);
+    // A group consumes consecutive nominal slots at its first deadline.
+    // Default group=1 preserves uniform acquisition even with batched TCP.
+    for (int i = 0; i < run.group; ++i) {
+      if (due && (run.next >= run.finish || nowMs() >= run.finish)) break;
+      grab(run.mode == 6 || (due && run.mode != 15), run.finish);
+      if (due) run.next += run.period;
+    }
     if (cold && run.off != 3 && !cameraOff(run.off == 2)) finish("camera_stop");
     if (due) {
-      run.next += run.period;
       // A slight overrun can still deliver inside the next slot.
       while (run.next + run.period <= nowMs() && run.next < run.finish) {
         run.next += run.period;
         ++run.missed;
       }
+      // Final partial batches must be sent *inside* the gate, including
+      // N-1 flow packets and runs whose length is not divisible by batch.
+      // Clustered motion's first group has one fewer packet. Don't carry
+      // its partial batch into the next acquisition group.
+      if (run.group > 1 || run.next >= run.finish) flushBatch();
     }
   }
+  if (run.mode == 8) run.rssiEnd = WiFi.RSSI();
   if (continuous()) {
     run.vsync = endCounting();
     run.gateMs = millis() - gateStart;
@@ -416,7 +679,18 @@ void startRun() {
   cfg.mic = param("mic", 0, 1);
   cfg.powerSave = param("ps", 0, 3);
   cfg.tx = param("tx", 8, 78);
-  cfg.vga = param("vga", 0, 2);
+  cfg.vga = param("vga", 0, 3);
+  cfg.pipe = optionalParam("pipe", 0, 1, 0);
+  cfg.pull = optionalParam("pull", 0, 1, 0);
+  cfg.phy = optionalParam("phy", 0, 2, 0);
+  cfg.work = optionalParam("work", Full, Connected, Full);
+  cfg.payload = optionalParam("payload", Jpeg, Dummy1024, Jpeg);
+  cfg.depth = optionalParam("depth", 1, maxDepth, 4);
+  cfg.gate = optionalParam("gate", 0, 1, 0);
+  cfg.autoSleep = optionalParam("pm", 0, 1, 0);
+  cfg.active = optionalParam("active", 0, 60, 0);
+  cfg.batch = optionalParam("batch", 1, maxDepth, 1);
+  cfg.group = optionalParam("group", 1, maxDepth, 1);
   cfg.quality = param("quality", 6, 50);
   cfg.threshold = param("threshold", 1, 255);
   cfg.port = param("port", 0, 65535);
@@ -429,7 +703,29 @@ void startRun() {
   bool continuousSensor = (cfg.mode >= 4 && cfg.mode <= 7) || cfg.mode == 12 || cfg.mode == 16;
   if (cfg.mode < 0 || cfg.seconds < 0 || cfg.period < 0 || cfg.mic < 0 ||
       (cfg.xclk != 10 && cfg.xclk != 16 && cfg.xclk != 20) || cfg.pllDiv < 1 ||
-      (cfg.off == 3 && !cold) || (cfg.vga == 2 && cfg.mode == 11) ||
+      (cfg.off == 3 && !cold) || (cfg.vga >= 2 && cfg.mode == 11) ||
+      (cfg.vga == 3 && cfg.off != 3) ||
+      cfg.work < 0 || cfg.payload < 0 || cfg.gate < 0 || cfg.autoSleep < 0 ||
+      cfg.depth < 1 || (cfg.depth != 4 && !cfg.pipe) ||
+      (cfg.active && (!BENCH_WIFI_TIMING || cfg.active < 8 || cfg.mode != 8 ||
+                      (cfg.powerSave != 1 && cfg.powerSave != 2))) ||
+      cfg.batch < 1 || cfg.batch > cfg.depth ||
+      (cfg.batch > 1 && (cfg.mode != 8 || !cfg.pipe || cfg.work != Full ||
+                         (cfg.powerSave != 1 && cfg.powerSave != 2))) ||
+      cfg.group < 1 || (cfg.group > 1 && (cfg.off != 3 || cfg.kbps || cfg.work == Standby ||
+          (cfg.mode != 15 && cfg.mode != 8) ||
+          (cfg.mode == 8 && cfg.work == Full && cfg.batch != cfg.group))) ||
+      ((cfg.work || cfg.payload || cfg.gate || cfg.autoSleep) && (cfg.off != 3 || cfg.kbps)) ||
+      (cfg.work == Standby && (cfg.payload || cfg.idle != cfg.cpu)) ||
+      (cfg.work == Connected && cfg.mode == 15) ||
+      (cfg.payload && (cfg.vga != 2 || cfg.pllDiv != 1)) ||
+      (cfg.payload == Gray && cfg.mode != 15 && cfg.work == Full) ||
+      (cfg.payload >= Dummy512 && (cfg.mode == 15 || cfg.work != Full)) ||
+      (cfg.autoSleep && (!pmAvailable || cfg.work == Standby || cfg.cpu <= cfg.idle ||
+                         cfg.mic || !cfg.gate || (cfg.mode == 8 && !cfg.powerSave))) ||
+      cfg.pull < 0 || (cfg.pull && cfg.mode != 8) ||
+      cfg.pipe < 0 || (cfg.pipe && (cfg.off != 3 || cfg.kbps || (cfg.mode != 8 && cfg.mode != 10))) ||
+      (cfg.phy && (cfg.phy != 2 || !bleStream)) ||
       cfg.gap < 0 || cfg.interval < 0 || (cfg.interval && (cfg.interval < 10 || cfg.interval % 5)) ||
       ((cfg.gap != 4 || cfg.interval) && !bleStream) ||
       (cfg.powerSave == 3 && cfg.mode != 7 && cfg.mode != 8) ||
@@ -457,18 +753,34 @@ void startRun() {
 }
 void status() {
   if (!authorized()) return;
-  char buf[1152];
+  char buf[1900];
   snprintf(buf, sizeof(buf),
-    "{\"protocol\":%u,\"revision\":4,\"build\":\"%s %s\",\"ota\":%s,\"slot\":\"%s\",\"psram\":%u,"
-    "\"id\":%u,\"mode\":%d,\"captured\":%u,\"sent\":%u,\"jpeg_bytes\":%llu,"
+    "{\"protocol\":%u,\"revision\":8,\"build\":\"%s %s\",\"ota\":%s,\"slot\":\"%s\",\"psram\":%u,"
+    "\"active_available\":%s,\"active\":%d,\"batch\":%d,\"group\":%d,\"bursts\":%u,"
+    "\"rssi_start\":%d,\"rssi_end\":%d,\"reject_code\":%d,\"reject_mask\":%u,\"triggers\":%u,"
+    "\"min_capture_gap_ms\":%u,\"max_capture_gap_ms\":%u,"
+    "\"pm_available\":%s,\"pm\":%d,\"sleep_us\":%llu,\"work\":%d,\"payload\":%d,"
+    "\"rejected\":%u,\"depth\":%d,\"gate\":%d,\"oversize\":%u,\"flows\":%u,\"valid_vectors\":%u,\"flow_us\":%llu,\"max_flow_us\":%u,"
+    "\"tx_phy\":%d,\"rx_phy\":%d,\"phy_rc\":%d,\"dle_rc\":%d,\"connections\":%u,"
+    "\"queue_peak\":%u,\"queue_drops\":%u,\"queue_wait_ms\":%u,"
+    "\"id\":%u,\"mode\":%d,\"captured\":%u,\"sent\":%u,\"payload_bytes\":%llu,\"jpeg_bytes\":%llu,"
     "\"vsync\":%d,\"gate_ms\":%u,\"hts\":%d,\"vts\":%d,\"idle_ms\":%u,"
     "\"budget_skipped\":%u,\"sleeps\":%u,\"ack_errors\":%u,"
     "\"mtu\":%d,\"interval_units\":%d,\"ble_retries\":%u,\"send_ms\":%u,\"max_send_ms\":%u,"
     "\"align_ms\":%u,\"stale\":%u,\"active_ms\":%u,\"cutoff\":%u,\"errors\":%u,\"missed\":%u,\"cycles\":%u,\"failure\":\"%s\"}",
     version, __DATE__, __TIME__, maintenance ? "true" : "false",
     esp_ota_get_running_partition()->label, (unsigned)ESP.getPsramSize(),
+    BENCH_WIFI_TIMING ? "true" : "false", run.active, run.batch, run.group, (unsigned)run.bursts,
+    run.rssiStart, run.rssiEnd, run.rejectCode, (unsigned)run.rejectMask, (unsigned)run.triggers,
+    (unsigned)run.minCaptureGap, (unsigned)run.maxCaptureGap,
+    pmAvailable ? "true" : "false", run.autoSleep, (unsigned long long)run.sleepUs, run.work, run.payload,
+    (unsigned)run.rejected, run.depth, run.gate, (unsigned)run.oversize, (unsigned)run.flows, (unsigned)run.validVectors,
+    (unsigned long long)run.flowUs, (unsigned)run.maxFlowUs,
+    run.txPhy, run.rxPhy, run.phyRc, run.dleRc, (unsigned)run.connections,
+    (unsigned)run.queuePeak, (unsigned)run.queueDrops, (unsigned)run.queueWaitMs,
     (unsigned)run.id, run.mode, (unsigned)run.captured, (unsigned)run.sent,
-    (unsigned long long)run.bytes, run.vsync, (unsigned)run.gateMs, run.hts, run.vts,
+    (unsigned long long)run.bytes, (unsigned long long)(run.payload ? 0 : run.bytes),
+    run.vsync, (unsigned)run.gateMs, run.hts, run.vts,
     (unsigned)run.idleMs, (unsigned)run.budgetSkipped, (unsigned)run.sleeps, (unsigned)run.ackErrors,
     run.mtu, run.intervalUnits, (unsigned)run.retries, (unsigned)run.sendMs, (unsigned)run.maxSendMs,
     (unsigned)run.alignMs, (unsigned)run.stale, (unsigned)run.activeMs, (unsigned)run.cutoff, (unsigned)run.errors, (unsigned)run.missed,
