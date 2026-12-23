@@ -5,7 +5,11 @@
 bool cameraOn(int size, int quality, bool continuous, int xclk, int pllDiv, bool gray = false);
 bool cameraClock(bool enable);
 bool cameraOff(bool standby = false);
-bool micOn();
+struct MicCounts {
+  uint32_t samples, errors, overflows, changing;
+};
+bool micOn(bool drain = false);
+MicCounts micCounts();
 void micOff();
 bool prepareSelector(bool vga);
 int frameChange(camera_fb_t *frame, int threshold);

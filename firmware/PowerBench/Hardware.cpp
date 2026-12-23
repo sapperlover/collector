@@ -5,6 +5,7 @@
 #include <driver/gpio.h>
 #include <soc/gpio_struct.h>
 #include <soc/gpio_sig_map.h>
+#include <atomic>
 
 static bool running;
 static i2s_chan_handle_t mic;
@@ -112,18 +113,71 @@ bool cameraOff(bool standby) {
   return ok;
 }
 
-bool micOn() {
+// PM experiments consume mono PCM in 20 ms blocks. Nothing is sent or retained.
+// The counters are sampled at the gate edges, excluding radio setup and teardown.
+static std::atomic<uint32_t> samples, readErrors, overflows, changing;
+static std::atomic<bool> stopReader;
+static SemaphoreHandle_t readerDone;
+
+static bool IRAM_ATTR micOverflow(i2s_chan_handle_t, i2s_event_data_t *, void *) {
+  overflows.fetch_add(1, std::memory_order_relaxed);
+  return false;
+}
+
+static void drainMic(void *) {
+  int16_t block[320];
+  while (!stopReader.load()) {
+    size_t bytes = 0;
+    esp_err_t err = i2s_channel_read(mic, block, sizeof(block), &bytes, 100);
+    if (err != ESP_OK || bytes != sizeof(block)) ++readErrors;
+    for (size_t i = 1; i < bytes / sizeof(block[0]); ++i) {
+      if (block[i] != block[0]) { ++changing; break; }
+    }
+    samples += bytes / sizeof(block[0]);
+  }
+  xSemaphoreGive(readerDone);
+  vTaskDelete(nullptr);
+}
+
+MicCounts micCounts() {
+  return {samples.load(), readErrors.load(), overflows.load(), changing.load()};
+}
+
+bool micOn(bool drain) {
   i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+  if (drain) channel.dma_frame_num = 320;
   if (i2s_new_channel(&channel, nullptr, &mic) != ESP_OK) return false;
   i2s_pdm_rx_config_t pdm{};
   pdm.clk_cfg = I2S_PDM_RX_CLK_DEFAULT_CONFIG(16000);
   pdm.slot_cfg = I2S_PDM_RX_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO);
   pdm.gpio_cfg.clk = GPIO_NUM_42;
   pdm.gpio_cfg.din = GPIO_NUM_41;
-  return i2s_channel_init_pdm_rx_mode(mic, &pdm) == ESP_OK && i2s_channel_enable(mic) == ESP_OK;
+  if (i2s_channel_init_pdm_rx_mode(mic, &pdm) != ESP_OK) return false;
+  if (drain) {
+    i2s_event_callbacks_t callbacks{};
+    callbacks.on_recv_q_ovf = micOverflow;
+    if (i2s_channel_register_event_callback(mic, &callbacks, nullptr) != ESP_OK) return false;
+  }
+  if (i2s_channel_enable(mic) != ESP_OK) return false;
+  if (!drain) return true;
+  stopReader = false;
+  readerDone = xSemaphoreCreateBinary();
+  if (!readerDone) return false;
+  if (xTaskCreate(drainMic, "mic_rx", 3072, nullptr, 4, nullptr) != pdPASS) {
+    vSemaphoreDelete(readerDone);
+    readerDone = nullptr;
+    return false;
+  }
+  return true;
 }
 
 void micOff() {
+  if (readerDone) {
+    stopReader = true;
+    xSemaphoreTake(readerDone, portMAX_DELAY);
+    vSemaphoreDelete(readerDone);
+    readerDone = nullptr;
+  }
   if (mic) {
     i2s_channel_disable(mic);
     i2s_del_channel(mic);

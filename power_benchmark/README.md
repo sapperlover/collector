@@ -1,5 +1,7 @@
 # PowerBench 功耗基线
 
+查阅 [Wi‑Fi 与 BLE 实测功耗和推荐配置](RESULTS.md)，可按待机、只拍照、逐帧传图和合批传图选择参数。
+
 适用本机 XIAO ESP32-S3 Sense、OV3660 和 8 MB Flash。实验固件在 `firmware/PowerBench/`，与 OpenGlass 固件分开。开机仅连接 WiFi 等待指令，摄像头、PDM 和 OTA 默认关闭。实验结束后自动回到待命。旧的 `/capture`、`:81/stream` 和音频接口在此固件下不可用。
 
 ## 从这里开始
@@ -20,6 +22,201 @@ pb run B7 B8 --fps 1 --seconds 60
 重新打开终端需重新定义 pb，也可直接用 `.venv/bin/python -m power_benchmark`。环境已配置，新环境用 `.venv/bin/python -m pip install -r power_benchmark/requirements.txt`。热点重新分配地址后，用热点设备列表或 115200 串口查看 IP，再修改 POWERBENCH_HOST。此处未修改旧项目的 ESP32_HOST。
 
 每次启动一组任务。最大省电 WiFi 预留 12 秒重新关联，其余常连 WiFi 传图组预留 5 秒准备，BLE 组预留 20 秒发现和订阅，其他组预留 3 秒，等待 START 后开始计时。END 之后会有退出和重新联网时间。期间设备暂停 HTTP 控制，Ctrl+C 只能停止电脑接收，板子仍会按下发的时长结束。默认 WiFi 图像由 ESP32 主动回连电脑，默认临时 TCP 端口，可用 `--port 18090` 固定接收端口。防火墙若拦截，请仅允许板子 IP 访问这个端口。BLE 组需要本机蓝牙已启用，Linux 使用 BlueZ。
+
+## 常开麦克风和主要配置复测（revision 12）
+
+目标是测出一直采音的整板增量、其中失去轻睡的代价，以及和图像一起上传额外数据的代价。三套实验都用 384×384 JPEG Q10、自动曝光、CPU 240/80 MHz、retain、20 MHz XCLK 帧间门控、PM 开启。控制变量是麦克风和 APB 锁。音频只在板上逐块读取检查，读完丢弃，不录音、不上传声音。图像按原方案传给电脑。
+
+### 准备
+
+沿用电脑热点和 5.0 V，地址变化时修改下方地址。第一次从 R11 升级需要一次 OTA。已有 R12 PM 二进制可直接使用，需重建时运行 `bash firmware/idf/build.sh`。
+
+```bash
+cd /home/lc/esp32sense/collector
+export POWERBENCH_HOST=10.42.0.96
+.venv/bin/python -m power_benchmark status
+.venv/bin/python -m power_benchmark ota --pm-build
+.venv/bin/python -m power_benchmark status
+```
+
+确认 revision 为 12，pm_available 和 active_available 为 true。已是 R12 可跳过 OTA。每套单独在 nRF Connect 开始和保存一次 PPK2 录波，先开录波再执行命令。每套有独立的 60 秒预检，回车进正式组，r 重测，q 退出。各组间会自动回连 Wi‑Fi。固定画面、光照、天线和接线。预检时麦克风采样异常请先退出。
+
+```bash
+.venv/bin/python -m power_benchmark.placement --host "$POWERBENCH_HOST" --suite miccheck
+.venv/bin/python -m power_benchmark.placement --host "$POWERBENCH_HOST" --suite micwifi
+.venv/bin/python -m power_benchmark.placement --host "$POWERBENCH_HOST" --suite micble
+```
+
+每组正式窗口 60 秒。A 为关麦且允许轻睡，B 为关麦且手动持有 APB 最高频率锁，C 为常开麦克风。C 由 I2S 驱动自行管理锁。A/C 每档按关、开、开、关复测，抵消部分随时间的漂移。B 只用于离线空闲分解。
+
+| 套件 | 正式组号 | 内容 | 预计整套用时 |
+|---|---|---|---|
+| miccheck | 1–6 | 离线、不拍照，A B C C B A。预检单独跑第 3 组检查采音 | 约 17 分钟，含下行的离线拍照组 |
+| miccheck | 7–10、11–14 | 离线 1、4 fps 只拍不传 | 同上 |
+| micwifi | 1–4、5–8、9–12 | 4 fps 逐张、1 fps 逐张、4 fps 四张一批。MAX、listen 5、8 ms、11 dBm、TCP pull、队列 4 | 约 22 分钟，含下行的定长组 |
+| micwifi | 13–16 | 4 fps 常开麦，按 8192、16192、16192、8192 B/帧上传校验数据，真实 JPEG 仅在板上采集 | 同上 |
+| micble | 1–4、5–8 | 4、1 fps 逐张传，15 ms / L15、+3 dBm、2M、MTU 247、DLE 251、gap 0、队列 4 | 约 13 分钟 |
+
+时间不含手动等待和额外重试。只想先看麦克风底耗可给 miccheck 加 `--end-case 6`，只看真实 JPEG 可给 micwifi 加 `--end-case 12`。加 `--dry-run` 仅预览。加 `--start-case N --end-case M` 会跳过预检，在新目录补测指定组。BLE 若实际间隔或 latency 不符，可先 `sudo -v` 再给 micble 加 `--ble-central sudo`。
+
+### 如何判读
+
+- 麦克风用 GPIO42 时钟、GPIO41 数据，I2S0 PDM 转 16 kHz、16 bit 单声道 PCM，按 320 个样本（20 ms）读取。60 秒应接近 960000 个样本。mic_samples 为窗口内读到的样本数，mic_errors、mic_overflows 应为 0。mic_changing 统计块内数值有变化的块数，用于发现全程恒定输出，无法验证音质。采样误差超过 1% 或两块中的较大值、出现读取错误或溢出、全程恒定均标异常。
+- 本地 IDF 5.5.4 的 `esp_driver_i2s/i2s_pdm.c` 为默认 PDM 接收时钟创建 `ESP_PM_APB_FREQ_MAX` 锁，`i2s_common.c` 在启用通道期间持有。PM 仍开，预计 B、C 的实际轻睡占比为零。A 没睡或 B/C 出现成功轻睡都会标记，需结合原始 sleep_us 复核。
+- 离线空闲的 B−A 估计持锁及失去轻睡的代价，C−B 包含麦克风、时钟、DMA、任务唤醒与读取检查。C−A 是每个场景下常开采音的总增量。不要直接把离线的持锁差额加到联网组。
+- micwifi 后四组相差 8000 B/帧 × 4 fps，等效未压缩 PCM 32 kB/s。用第 14、15 组均值减去第 13、16 组均值。它只模拟每 250 ms 随图片多传的字节量，不包括编码、独立音频连接或每 20 ms 单独发包。前 12 组和 micble 只上传真实 JPEG。
+- 重点看同一条件的两次功率、实收、晚到、JPEG 大小、平均灰度和 active_ms/captured。若差分与复测波动相近或某次失败，只补相应组。BLE 同时检查实际 PHY、间隔、latency 和功率等级。
+
+正式日志在 `power-results/套件-时间戳/formal/all.jsonl`。把 D 和 REC 改成同一次的目录和录波。下列命令只读取已保存的数据。汇总只比较同套件、同电压的合格组，补测时可同时传入多个 CSV。
+
+```bash
+D=power-results/miccheck-YYYYMMDD-HHMMSS/formal
+REC="$HOME/.config/nrfconnect/pc-nrfconnect-ppk/ppk2-YYYYMMDDThhmmss.ppk2"
+.venv/bin/python -m power_benchmark.report "$D/all.jsonl" --ppk2 "$REC" --voltage 5
+.venv/bin/python -m power_benchmark.mic_summary "$D/all.csv"
+```
+
+## BLE 帧间唤醒与发送等待（revision 11）
+
+建议先跑 `blewake`。上轮 1 fps、8 KiB 的 58 个完整周期中，有 28 个在采集开始 250 ms 后仍出现间距约 15 ms 的密集功率脉冲。有些脉冲串隔约 2.5 s 再现，无法仅靠功率波形识别原因。本轮分别检查本地信道评估、实际连接间隔和发送期间的睡眠限制。
+
+### 准备和首轮
+
+沿用电脑热点和 5.0 V，打开电脑蓝牙。已有 R11 PM 二进制时直接 OTA 一次。若要重建，先运行 `bash firmware/idf/build.sh`。请勿使用普通 Arduino 构建替代。
+
+```bash
+cd /home/lc/esp32sense/collector
+export POWERBENCH_HOST=10.42.0.96
+pb() { .venv/bin/python -m power_benchmark "$@"; }
+pb status
+pb ota --pm-build
+pb status
+```
+
+确认 revision 为 11，pm_available 和 ble_assess_available 均为 true。以后每套只需下发参数。板址变化时同步修改上面的环境变量。先在 nRF Connect 开始 PPK2 录波，再执行下面的命令。
+
+```bash
+.venv/bin/python -m power_benchmark.placement --host "$POWERBENCH_HOST" --suite blewake
+```
+
+每套先独立做一次 60 s 位置检查。除 bleverify 传真实 JPEG 外，检查组为 1 fps、8 KiB。看实际 PHY 2M/2M、15 ms / latency 15（blepm 选其他间隔时按所选参数）、60/60、无异常，采集活跃约 36 ms/张。上轮原版定长 8 KiB 整板约 110 mW，仅供参考。按 r 回车重测，直接回车正式开始，q 退出。调整位置时保持画面和光照不变，正式开始后不动天线。可连续录波，结束后按套保存 .ppk2。检查日志在 check-XX，正式日志在 `power-results/套件-时间戳/formal/all.jsonl`。
+
+### 分阶段实验
+
+每组 20 s 准备、60 s 测量，另有回连时间。预计时长含一次位置检查，不含手动等待。统一 B10、384×384 Q10、自动曝光、真实采集、单张上传、240/80 MHz、自动轻睡、相机 retain、停 XCLK、麦克风关、队列 4、+3 dBm、请求 2M/247/251、分片间隔 0。定长上传会将真实 JPEG 替换成可逐字节校验的测试数据，采集字节数另存。基准为 15 ms / latency 15，保留控制器默认信道评估，发送期间保持原有 CPU 锁和蓝牙策略。
+
+| 套件 | 正式组 | 预计时长 | 要回答的问题 |
+|---|---|---|---|
+| blewake | 8 | 约 13 分钟 | 本地信道评估是否引起密集唤醒？1–4 为 8 KiB，依次开关关开。5–6 拍不传，开关。7–8 传 512 B，关开。均为 1 fps |
+| blegap | 9 | 约 14 分钟 | 允许的最长空闲事件间距同为 240 ms 时，放宽连接间隔是否划算？1–4 传 8 KiB，依次 15/15、30/7、60/3、120/1。5–8 传 512 B，逆序。9 复测 1。均为 1 fps |
+| blepm | 5 | 约 9 分钟 | 发送等待能否睡得更久？1 fps、8 KiB，依次为原策略、只提前释放 CPU 锁、两者同时开、只允许蓝牙发送时休眠、复测原策略 |
+| bleverify | 8 | 约 13 分钟 | 在真实 JPEG 下是否仍省电？1、4 fps 各四组，每档为基准、候选、候选、基准。候选必须至少有一项变化 |
+
+以下各套可以独立执行。默认保留信道评估。仅当首轮关闭评估有稳定收益时，给 blegap 和 blepm 加 `--ble-no-assess`。blepm 和 bleverify 可成对指定 `--ble-interval-ms 30 --ble-latency 7` 等实测有效参数。末行仅演示如何选择候选，按结果取舍。
+
+```bash
+.venv/bin/python -m power_benchmark.placement --host "$POWERBENCH_HOST" --suite blegap
+.venv/bin/python -m power_benchmark.placement --host "$POWERBENCH_HOST" --suite blepm
+.venv/bin/python -m power_benchmark.placement --host "$POWERBENCH_HOST" --suite bleverify --ble-no-assess --ble-release-cpu --ble-send-sleep
+```
+
+加 `--dry-run` 预览。只跑首轮核心四组加 `--end-case 4`。续测或补测加 `--start-case N --end-case M`，跳过位置检查并写入新目录。若间隔请求未生效，可以按下文 R10 的 Linux 主机协助方式补测，placement 同样接受 `--ble-central hci` 或 `--ble-central sudo`。同一对照保持主机策略一致。BLE 发现超时等异常中止后，先等板子恢复 HTTP。
+
+### 控制与读回
+
+- `--ble-no-assess` 在 R11 PM 初始化时将本机控制器的 `ble_chan_ass_en` 设为 0。通过本项目 CMake 链接包装 NimBLE 的初始化调用实现，不改 SDK 文件、电脑蓝牙设置或 NVS。默认保留 SDK 设置。日志的 bnoeval 是请求值，ble_assess_init 为成功初始化时传入的值，无法据此证明无线行为已经改变。须检查链路质量，干扰时关闭评估可能不利。
+- `--ble-release-cpu` 在相机待机、XCLK 关闭且帧已复制到发送队列后，不再等发送任务归还队列槽才释放采集 CPU 锁。下次采集前重新加锁。只适用于 B10、自动轻睡、全传、单张 JPEG 管线或对应定长负载。brel 为请求值，ble_releases 和 ble_busy_releases 分别记录释放次数和释放前仍有发送任务的次数。后者接近零说明两种策略实际重叠很少。idle_ms 包含释放后的发送阶段，实际轻睡看 sleep_us。
+- `--ble-send-sleep` 沿用 R10 的 bsave，允许控制器在提交分片时省电。它与 CPU 锁独立。R11 在准备时间足够且读回不符时补请求一次 PHY 或连接参数，测量期间不主动改参数。读回不符、测量前后参数变化或 DLE 未确认会标记异常。
+
+### 分析与判据
+
+将 LOG 和 REC 替换为本次正式日志和对应录波。供电变化时修改电压。
+
+```bash
+LOG=power-results/blewake-YYYYMMDD-HHMMSS/formal/all.jsonl
+REC="$HOME/.config/nrfconnect/pc-nrfconnect-ppk/ppk2-YYYYMMDDThhmmss.ppk2"
+.venv/bin/python -m power_benchmark.report "$LOG" --ppk2 "$REC" --voltage 5
+.venv/bin/python -m power_benchmark.ble_tail "$LOG" --ppk2 "$REC" --voltage 5
+```
+
+- all.csv 包含所有组。先看 issues 为空、实际参数一致、全收齐的组，1 fps 应为 60 张，4 fps 应为 240 张。拍不传应拍 60 张、收 0 张。核对 capture_bytes_mean、active_ms、sleep_pct、full_mW 和收齐时间。ble_arrival_ms 记录从每个计划采集时刻到电脑收齐的估计毫秒数，含拍照、传输和电脑调度，受校时误差影响。仅对顺序完整的逐帧传输记录。CSV 提供 p95、最大值和达到 250 ms 的帧数。
+- all.tail.csv 只处理 1 fps B10 单张拍照和拍不传。每 0.1 ms 平均功率，在每个整秒前后 60 ms 内寻找超过 400 mW 的至少 23 ms 平台，合并约 1 ms 内间隙。相邻起点相距 970–1030 ms 才纳入，正常 60 s 有 58 个完整周期。first250_mJ 包含拍摄和发送，tail_mJ 与 tail_mW 覆盖随后到下帧。arrival_in_tail 表示电脑收齐落入尾段的周期数，此时尾段可能含传输，不能当作纯待机。旧日志该字段为空。
+- 尾段内用 50 mW 阈值、约 0.5 ms 合并间隙、局部底耗以上 0.5 mJ 筛脉冲。相邻起点相差实测连接间隔 ±1 ms 算一对。dense_pct 是至少一对的周期占可识别周期的百分比，pairs_per_cycle 是每周期平均对数。不同连接间隔下可出现的对数上限不同，跨组以能量为主。脉冲不等于已确认的链路层重传。
+- 先看第 1 对第 2 和第 4 对第 3 的改善方向是否一致，比较重复基准的波动。只有尾段能量下降、整板 full_mW 也下降，且收齐、时延和链路稳定性可接受，才进入真实 JPEG 验证。不能用更少的密集对数替代节能结论。4 fps 只看完整 250 ms 周期与收齐时间，不套用 1 fps 的尾段定义。
+
+## BLE 省电实验（revision 10）
+
+首次使用先恢复电脑热点和蓝牙，板子按原接线供电。以下是这台电脑的热点地址。若地址变化请替换。已有 R10 PM 构建时可略过构建命令。OTA 只需一次，后面每组会分别下发参数。
+
+```bash
+cd /home/lc/esp32sense/collector
+export POWERBENCH_HOST=10.42.0.96
+pb() { .venv/bin/python -m power_benchmark "$@"; }
+pb status
+# 如需重新编译，运行 bash firmware/idf/build.sh
+pb ota --pm-build
+pb status
+```
+
+确认最后一次 status 中 revision 至少为 10、pm_available 和 active_available 为 true。实验期间只用 PPK2 供电，固定天线、画面和光照。先在 nRF Connect 中开始录波，确认电流曲线在走。建议分套录制，依次保存 JSONL 和对应的 .ppk2。以下命令使用时间戳生成新文件。每组结果会立即写入日志。
+
+```bash
+pb sweep bleidle --seconds 30 --keep-going
+```
+
+首轮共 11 组，含每组 20 秒准备及回连约 10 分钟。相机完成初始化后软件待机并停 XCLK，测量期间保持 BLE 通知订阅，不拍照、不上传，正常应为 captured=received=0。每组结束后看终端的请求值和实际值。先挑选协商成功、参数稳定且 PPK2 功耗较低的组合，再做拍摄和上传验证。7 只是示例候选，没测到有效候选时可先沿用 15 ms、0。无需一次跑完后面所有套件。
+
+```bash
+link=(--ble-interval-ms 15 --ble-latency 7)
+pb sweep blelink  "${link[@]}" --seconds 60 --keep-going
+pb sweep bletx    "${link[@]}" --seconds 60 --keep-going
+# 根据 bletx 选择可复现的发送参数。空数组保留原始策略。
+tx=()
+# 例如 tx=(--ble-large-mbuf --ble-send-sleep --ble-tx-dbm 3)
+pb sweep blebytes "${link[@]}" "${tx[@]}" --seconds 60 --keep-going
+pb sweep blebatch "${link[@]}" "${tx[@]}" --seconds 60 --keep-going
+```
+
+| 套件 | 组数 | 顺序及比较方法 |
+|---|---:|---|
+| bleidle | 11 | 固定 15 ms，latency 依次为 0、1、3、7、15、31。随后 latency 0，间隔依次为 30、60、100、200 ms。最后复测首组 |
+| blelink | 10 | 1 和 4 fps 各 5 组。离线拍、原始连接拍不传、候选连接拍不传、原始全传、候选全传。原始为 15 ms、0。未指定候选时用 15 ms、7 |
+| bletx | 12 | 4 fps 逐帧依次测默认策略、允许发送时省电、每 4/8/16 片让出 1 ms、发射功率 +9/+3/0/−6/−12 dBm、大缓冲块、大缓冲块加发送省电。各项相对第 1 组单独改动，最后一组组合验证 |
+| blebytes | 14 | 1 fps 先 BLE 后 WiFi，各测一组拍不传及 512/1024/2048/4096/8192/16384 B 每张。保留真实拍摄，队列改填序号低字节重复的测试数据，接收端逐字节校验。分别减去对应链路拍不传组可估算上传增量。比较整机用 full_mW |
+| blebatch | 10 | 1 fps 批量 1/2/2/1 张，4 fps 批量 1/2/4/4/2/1 张。均匀采集，每批集中入队。bursts 统计应用层放行批次，单批可跨多个无线连接事件 |
+
+### bletx 带位置检查的入口
+
+先开始 PPK2 录波，再执行以下命令。它包含正式 12 组，无需另跑上面的 `pb sweep bletx`。
+
+```bash
+.venv/bin/python -m power_benchmark.placement --suite bletx --host 10.42.0.96
+```
+
+此入口固定 15 ms、latency 15，每组 60 秒。位置检查复用第 1 组，4 fps 逐帧传图。看 START 和 END 之间的电流，检查实收 240/240、实际参数和异常。上轮约 261 mW（5 V 下约 52 mA），7.33 kB/张，采集活跃约 36 ms/张，仅作参考。调整天线时尽量保持画面和光照不变。按 r 回车重测，直接回车开始正式组，q 回车结束。位置检查与正式组分别写入 `power-results/bletx-时间戳/check-XX/all.jsonl` 和 `formal/all.jsonl`。可连续录波，正式组结束后保存。加 `--start-case N` 跳过位置检查并从正式第 N 组续测。
+
+默认 384×384 Q10、240/80 MHz、自动轻睡、麦克风关、队列 4。BLE 申请 2M PHY、MTU 247 和 DLE 251，分片间隔 0。WiFi 对照为 MAX 8 ms、listen 5、11 dBm、TCP pull。bleidle 固定扫描参数。blelink 和 bletx 接收候选间隔及 latency。blebytes 和 blebatch 还支持复用发送参数。手动 run B10 可用 `--ble-pace 4` 等指定让出节奏，要求 `--ble-gap-ms 0`。大缓冲块使用现有 NimBLE 池，预留协议头并申请能装下整片的块。发送省电允许控制器在提交分片期间自行休眠，实际睡眠仍取决于调度。
+
+### 协商失败与续测
+
+若第 4 组仍读回 latency 0，或第 7 组仍读回 15 ms，可在 Linux 上对该组尝试主机端更新。默认只由 ESP32 请求。下例仅更新当前适配器上匹配该板地址的 LE 连接，不改 BlueZ 全局设置。
+
+```bash
+pb sweep bleidle --start-case 4 --end-case 4 --seconds 15 --ble-central hci
+```
+
+如果 hcitool 报权限不足且希望使用管理员权限，在同一终端运行 `sudo -v`，再将 `--ble-central hci` 换为 `--ble-central sudo`。仅 lecup 使用 sudo -n，凭据过期将标记 ble_central_failed。若主机协助有效，后续 BLE 套件也加相同选项。参数能否生效以板端读回为准。用 `--dry-run` 预览，用 `--start-case N` 从第 N 组重新开始。`--keep-going` 会继续执行带质量标记的组，连接超时等异常仍可能中止。
+
+### 分析
+
+```bash
+# LOG 为命令输出中的 JSONL 路径，REC 为同一轮保存的 .ppk2 路径
+.venv/bin/python -m power_benchmark.report "$LOG" --ppk2 "$REC" --voltage 5
+# 真实 JPEG 全传组还可比较每档最优配置
+.venv/bin/python -m power_benchmark.compare "${LOG%.jsonl}.csv"
+```
+
+优先看 issues 为空、实际参数一致的组。ble_start_ms / ble_actual_ms 和 ble_start_latency / ble_latency 分别对应测量前后读回值。ble_updates 统计两次采样间成功的连接参数更新。ble_params_rc 是请求返回码，ble_tx_octets 为空表示未观察到 DLE 事件。ble_actual_dBm 为控制器档位读回，ble_rssi_start/end 为板端接收信号。ble_alloc_failures 是分配失败次数，包含在 ble_retries 缓冲等待次数中。ble_backoff_ms 统计请求退避的时长。send_ms 是提交分片的累计耗时，无法直接推断空口时间。JPEG 组需要收到并解码全部图片，且 late_frames、queue_drops、missed 均为零。不能将固定测试字节当作 JPEG，或将未生效的候选当作优化收益。
 
 ## 相机采集与 PSRAM 历史帧（revision 9）
 
@@ -360,7 +557,7 @@ ls -lt "$DIR"/*.ppk2
 - B7 的 FPS 只影响发送。B8、B10 默认每次只读取一张 JPEG，间隔内释放驱动、停止 XCLK，包含重新初始化成本和首帧曝光影响。这两组没有修改传感器的连续曝光帧率。B9 首次工作从窗口起点开始，随后按周期唤醒，周期至少 5 秒，建议至少 10 秒。断开 WiFi 后不能远程提前唤醒。XIAO 未接出专用 PWDN 控制，本程序无法保证 OV3660 或整板物理断电。
 - B11 首帧必传。阈值为平均绝对亮度差，范围 1–255，越高通常传得越少。它是简单的画面变化基线，不做语义判断。
 - 默认 VGA 640×480，可用 `--size qvga` 改为 320×240。JPEG 质量参数 `--quality 10`，支持 6–50，越小质量越高。建议在同分辨率、画面、光照和电压下比较 B7/B8 或 B8/B10。BLE 吞吐受电脑和协商 MTU 影响。
-- 默认 `--no-wifi-sleep --tx-dbm 19.5 --no-mic`。用 `--wifi-sleep` 开启 WiFi 最小 modem 省电，用 `--tx-dbm 11` 等限制最大发射功率。无线关闭的组不应用 WiFi 参数。用 `--mic` 启用 16 kHz PDM 接收硬件和 DMA，不读取或上传音频。B0/B13 禁止开启，B9/B14 仅在工作期启用。
+- 默认 `--no-wifi-sleep --tx-dbm 19.5 --no-mic`。用 `--wifi-sleep` 开启 WiFi 最小 modem 省电，用 `--tx-dbm 11` 等限制最大发射功率。无线关闭的组不应用 WiFi 参数。`--mic` 单独使用时只启用 16 kHz PDM 硬件和 DMA。R12 的 `--mic --auto-sleep` 持续读取并丢弃 PCM，`--apb-lock --auto-sleep` 提供关麦持锁对照，`--work pm-idle` 允许不拍照时释放采集 CPU 锁。B0/B13 禁止开启麦克风，B9/B14 仅在工作期启用。
 - `--seconds` 每组 3–3600 秒，默认 60。B7、B8、B10、B12、B15 使用 `--fps`，目标范围 0.001–20，实际受硬件和传输影响。过高会出现漏周期或传输不完整。
 - `pb run all --seconds 60` 依次执行全部 12 组，通常先单组验证。遇到设备报告错误、帧数不符等会记录 issues 后停止。可用 `--keep-going` 继续处理这类结果，通信异常仍会中断。每次收到完整状态报告才下发下一组。
 

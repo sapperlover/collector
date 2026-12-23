@@ -17,7 +17,7 @@ PERFORMANCE = {'device_errors_or_missed_periods', 'below_send_target', 'queue_dr
 def parse_row(row):
     if (row.get('mode') not in LINK or row.get('camera_off') != 'retain'
             or row.get('payload', 'jpeg') != 'jpeg' or row.get('work', 'full') != 'full'
-            or not row.get('case') or float(row['budget_kbps']) != 0):
+            or int(row.get('apb_lock') or 0) or not row.get('case') or float(row['budget_kbps']) != 0):
         return None
     issues = list(filter(None, row.get('issues', '').split('|')))
     if set(issues) - PERFORMANCE:
@@ -61,6 +61,12 @@ def parse_row(row):
                 f" active={active} batch={batch} group={group}")
     settings += (f" tx={row.get('tx_dBm') or '-'}" if link == 'WiFi'
                  else f" interval={row.get('ble_actual_ms') or '-'}")
+    if link == 'BLE' and row.get('ble_latency') not in (None, ''):
+        settings += (f" latency={row['ble_latency']} tx={row.get('ble_actual_dBm')}"
+                     f" send_sleep={row.get('ble_send_sleep')} pace={row.get('ble_pace')}"
+                     f" large_mbuf={row.get('ble_large_mbuf')}")
+        if row.get('ble_release_cpu') not in (None, ''):
+            settings += f" no_assess={row.get('ble_no_assess')} release_cpu={row['ble_release_cpu']}"
     if history != (1, 0, 0, 0) or row.get('waitlow') == '1':
         settings += (f" stride={history[0]} cacheKiB={history[1]} replay={history[2]}"
                      f" exposure={history[3]} waitlow={row.get('waitlow') or '0'}")

@@ -16,8 +16,8 @@ import time
 
 import aiohttp
 
-from .profiles import (BLE, WIFI_DATA, WAKE, SUITES, CAMERA_SUITES, EXPOSURES, OFF, PS,
-                       SIZES, DIMENSIONS, WORK, PAYLOAD, config, suite)
+from .profiles import (BLE, WIFI_DATA, WAKE, SUITES, CAMERA_SUITES, BLE_SUITES, EXPOSURES, OFF, PS,
+                       BLE_R11, MIC_SUITES, SIZES, DIMENSIONS, WORK, PAYLOAD, config, suite)
 
 ROOT = Path(__file__).resolve().parents[1]
 MODES = {
@@ -42,6 +42,8 @@ MODES = {
 HEADER = struct.Struct('<III')
 REPLAY_FLAG = 1 << 31
 R9_WIRE_DEFAULTS = dict(waitlow=0, exposure=0, cache=0, stride=1, replay=0)
+R10_WIRE_DEFAULTS = dict(latency=0, btx=0, bsave=0, pace=0, bpool=0, fixed=0)
+R11_WIRE_DEFAULTS = dict(brel=0, bnoeval=0)
 
 
 def secret(key):
@@ -60,7 +62,7 @@ def local_address(host):
 
 class Frames:
     def __init__(self, host, run_id, expected=None, quick_ack=False, payload=0, save_flow=False,
-                 stride=1, replay=0):
+                 stride=1, replay=0, fixed=0):
         self.host = host
         self.run_id = run_id
         self.count = self.total = self.last_seq = self.invalid = 0
@@ -74,6 +76,7 @@ class Frames:
         self.luma_sum = 0
         self.bad_jpeg = 0
         self.payload = payload
+        self.fixed = fixed
         self.valid_vectors = 0
         self.magnitude = 0.0
         self.fields = [] if save_flow and payload == 2 else None
@@ -91,7 +94,11 @@ class Frames:
                                     self.stride > 1 and seq != self.last_seq + self.stride)):
             self.invalid += 1
             return
-        if self.payload:
+        if self.fixed:
+            if seq != self.last_seq + 1 or jpeg != bytes([seq & 255]) * self.fixed:
+                self.invalid += 1
+                return
+        elif self.payload:
             if (self.payload == 1 or seq < 2 or len(jpeg) != (1024 if self.payload == 4 else 512)
                     or (self.payload >= 3 and any(jpeg))):
                 self.invalid += 1
@@ -202,6 +209,60 @@ async def wait_result(client, host, run_id):
     raise RuntimeError('No result after wake, check the board IP and WiFi')
 
 
+def ble_issues(cfg, dev):
+    """A submitted parameter request is not evidence that the peer accepted it."""
+    reasons = []
+    interval = cfg.get('interval')
+    if not dev.get('ble_start_units') or not dev.get('interval_units'):
+        reasons.append('ble_link_unconfirmed')
+    if interval and interval != dev.get('ble_start_units', 0) * 1.25:
+        reasons.append('ble_start_interval_mismatch')
+    if interval and any(dev.get(k) != cfg.get('latency', 0)
+                        for k in ('ble_start_latency', 'ble_latency')):
+        reasons.append('ble_latency_mismatch')
+    if dev.get('ble_updates') or any(dev.get(a) != dev.get(b) for a, b in (
+            ('ble_start_units', 'interval_units'), ('ble_start_latency', 'ble_latency'),
+            ('ble_start_timeout', 'ble_timeout'), ('ble_start_mtu', 'mtu'),
+            ('ble_start_octets', 'ble_tx_octets'),
+            ('ble_start_tx_phy', 'tx_phy'), ('ble_start_rx_phy', 'rx_phy'),
+            ('ble_start_level', 'ble_level'))):
+        reasons.append('ble_link_changed')
+    if cfg.get('btx') and (dev.get('ble_power_rc') != 0 or any(
+            dev.get(k) != cfg['btx'] for k in ('ble_start_level', 'ble_level'))):
+        reasons.append('ble_power_mismatch')
+    if cfg.get('phy') == 2:
+        if dev.get('mtu') != 247:
+            reasons.append('ble_mtu_mismatch')
+        if dev.get('rx_phy') != 2:
+            reasons.append('ble_rx_phy_mismatch')
+        if dev.get('dle_rc'):
+            reasons.append('ble_dle_request_failed')
+        if dev.get('ble_tx_octets') and dev['ble_tx_octets'] != 251:
+            reasons.append('ble_dle_mismatch')
+        elif dev.get('revision', 0) >= 11 and not dev.get('ble_tx_octets'):
+            reasons.append('ble_dle_unconfirmed')
+    if dev.get('revision', 0) >= 11:
+        if (cfg.get('bnoeval') or dev.get('ble_assess_available')) and (
+                dev.get('ble_assess_init') != 1 - cfg.get('bnoeval', 0)):
+            reasons.append('ble_assessment_unconfirmed')
+        if cfg.get('brel') and not dev.get('ble_releases'):
+            reasons.append('ble_release_unconfirmed')
+    return reasons
+
+
+def ble_arrival_metrics(cfg, frames, start):
+    """PC completion relative to each nominal slot, including capture and host delay."""
+    if (cfg['mode'] != 10 or cfg.get('work') or cfg.get('payload') or cfg.get('kbps')
+            or cfg.get('batch', 1) != 1 or not frames.count or frames.invalid
+            or frames.last_seq != frames.count):
+        return {}
+    offsets = [round((t - start) * 1000 - i * cfg['period'], 2)
+               for i, t in enumerate(frames.arrivals)]
+    ordered = sorted(offsets)
+    return dict(ble_arrival_ms=offsets, ble_arrival_p95_ms=ordered[math.ceil(.95*len(offsets))-1],
+                ble_arrival_max_ms=ordered[-1], ble_arrival_after_250=sum(v >= 250 for v in offsets))
+
+
 def summarize(cfg, status, frames):
     duration = cfg['seconds']
     mode = cfg['mode']
@@ -211,9 +272,9 @@ def summarize(cfg, status, frames):
     if status['mode'] != mode or status['id'] != frames.run_id:
         reasons.append('wrong_run')
     work, payload = cfg.get('work', 0), cfg.get('payload', 0)
-    if work == 1 and status['captured']:
+    if work in (1, 3, 4) and status['captured']:
         reasons.append('unexpected_capture')
-    if work != 1 and mode >= 4 and mode != 13 and not status['captured']:
+    if work not in (1, 3, 4) and mode >= 4 and mode != 13 and not status['captured']:
         reasons.append('no_frames_captured')
     if work and (status['sent'] or frames.count):
         reasons.append('unexpected_upload')
@@ -226,6 +287,23 @@ def summarize(cfg, status, frames):
         controls.update(active=0, batch=1, group=1)
     if status.get('revision', 0) >= 9:
         controls.update(R9_WIRE_DEFAULTS)
+    if status.get('revision', 0) >= 10:
+        controls.update(R10_WIRE_DEFAULTS)
+        if mode == 10:
+            reasons.extend(ble_issues(cfg, status))
+    if status.get('revision', 0) >= 11:
+        controls.update(R11_WIRE_DEFAULTS)
+    if status.get('revision', 0) >= 12:
+        controls.update(mic=0, apb=0)
+    if cfg.get('pm') and cfg.get('mic'):
+        # A partial block at either gate edge is normal. Exclude broken
+        # streams even if the image counts and the PM counters look good.
+        if abs(status.get('mic_samples', 0) - 16000*duration) > max(640, 160*duration):
+            reasons.append('mic_sample_count')
+        if status.get('mic_errors') != 0 or status.get('mic_overflows') != 0:
+            reasons.append('mic_read_or_overflow')
+        if not status.get('mic_changing'):
+            reasons.append('mic_flat')
     stride, replay = cfg.get('stride', 1), cfg.get('replay', 0)
     if cfg.get('cache'):
         count = status.get('cached', 0)
@@ -249,7 +327,9 @@ def summarize(cfg, status, frames):
     if status.get('revision', 0) >= 7 and any(status.get(k) != cfg.get(k, default)
                                              for k, default in controls.items()):
         reasons.append('control_mismatch')
-    if status.get('revision', 0) >= 8 and mode == 8 and not work and cfg.get('pipe'):
+    count_bursts = ((mode == 8 and status.get('revision', 0) >= 8) or
+                    (mode == 10 and status.get('revision', 0) >= 10))
+    if count_bursts and not work and cfg.get('pipe'):
         sent = status.get('sent', 0)
         # A capture group flushes even its first short motion batch. Count
         # capture groups there, and payload batches for uniform acquisition.
@@ -264,8 +344,10 @@ def summarize(cfg, status, frames):
             reasons.append('flow_count')
         if frames.count and frames.valid_vectors != status.get('valid_vectors'):
             reasons.append('flow_vector_mismatch')
-    if cfg.get('pm') and not status.get('sleep_us'):
+    if cfg.get('pm') and not (cfg.get('apb') or cfg.get('mic')) and not status.get('sleep_us'):
         reasons.append('sleep_unconfirmed')
+    if cfg.get('pm') and (cfg.get('apb') or cfg.get('mic')) and status.get('sleep_us'):
+        reasons.append('sleep_during_apb_lock')
     if status.get('cutoff'):
         reasons.append('transfer_at_deadline')
     if status.get('queue_drops'):
@@ -289,14 +371,15 @@ def summarize(cfg, status, frames):
         reasons.append('below_send_target')
     if cfg.get('kbps') and frames.total > cfg['kbps'] * duration * 125:
         reasons.append('over_budget')
-    if (mode == 15 or work == 2) and work != 1 and status['captured'] < math.floor(duration*1000/cfg['period']):
+    if (mode == 15 or work == 2) and work not in (1, 4) and status['captured'] < math.floor(duration*1000/cfg['period']):
         reasons.append('below_capture_target')
     if cfg.get('interval') and cfg['interval'] != status.get('interval_units', 0) * 1.25:
         reasons.append('ble_interval_mismatch')
+    is_jpeg = not payload and not cfg.get('fixed')
     result = dict(config=cfg, device=status, received=frames.count, received_bytes=frames.total,
-                sensor_fps=vsync_fps, jpeg_bytes_mean=frames.total/frames.count if frames.count and not payload else None,
+                sensor_fps=vsync_fps, jpeg_bytes_mean=frames.total/frames.count if frames.count and is_jpeg else None,
                 invalid=frames.invalid, read_fps=status['captured']/duration,
-                receive_fps=frames.count/duration, jpeg_mbps=0 if payload else frames.total*8/duration/1e6,
+                receive_fps=frames.count/duration, jpeg_mbps=frames.total*8/duration/1e6 if is_jpeg else 0,
                 issues=reasons)
     if stride > 1:
         result.update(live_received=frames.count - frames.replayed, history_received=frames.replayed)
@@ -314,13 +397,17 @@ async def measure(client, args, cfg):
     run_id = secrets.randbelow(2147483647) + 1
     verify = mode in (8, 10) and cfg.get('off') == 3
     payload = cfg.get('payload', 0)
-    frames = Frames(args.host, run_id, DIMENSIONS[cfg['vga']] if verify and not payload else None,
-                    cfg.get('pipe'), payload, args.save_flow, cfg.get('stride', 1), cfg.get('replay', 0))
-    frames.check_luma = bool(frames.expected and args.action == 'sweep' and args.modes[0] in CAMERA_SUITES)
+    fixed = cfg.get('fixed', 0)
+    frames = Frames(args.host, run_id, DIMENSIONS[cfg['vga']] if verify and not (payload or fixed) else None,
+                    cfg.get('pipe'), payload, args.save_flow, cfg.get('stride', 1), cfg.get('replay', 0), fixed)
+    frames.check_luma = bool(frames.expected and args.action == 'sweep'
+                             and args.modes[0] in (*CAMERA_SUITES, *MIC_SUITES))
     port = (args.port or 18090) if cfg.get('pull') else 0
     monitor = None
     stop = asyncio.Event()
     ble_task = None
+    central = None
+    central_log = {}
     async with AsyncExitStack() as stack:
         if mode in WIFI_DATA and not cfg.get('pull'):
             server = await asyncio.start_server(frames.accept, local_address(args.host), args.port)
@@ -358,8 +445,12 @@ async def measure(client, args, cfg):
             stack.push_async_callback(asyncio.wait_for, stream, 2)
             stack.callback(frames.close)
         if mode in BLE:
+            method = getattr(args, 'ble_central', 'off')
+            if mode == 10 and cfg.get('interval') and method != 'off':
+                central_log.update(method=method, submitted=False)
+                central = (cfg, method, start, central_log)
             ble_task = asyncio.create_task(receive(f'PowerBench-{run_id:08x}', mode != 3,
-                                                   stop, frames.frame))
+                                                   stop, frames.frame, central))
         print(f"B{mode} id={run_id}, start in {ack['lead_ms']/1000:g}s, "
               f"duration {cfg['seconds']}s", flush=True)
         try:
@@ -379,8 +470,14 @@ async def measure(client, args, cfg):
     start += offset
     end += offset
     result = summarize(cfg, status, frames)
+    if verify:
+        result.update(ble_arrival_metrics(cfg, frames, start))
+    if central:
+        result['ble_central'] = central_log
+        if not central_log['submitted']:
+            result['issues'].append('ble_central_failed')
     if verify and not cfg.get('work'):
-        if not payload:
+        if not payload and not fixed:
             result['decoded'] = frames.count
             result['bad_jpeg'] = frames.bad_jpeg
         result['late_frames'] = sum(t > end for t in frames.arrivals)
@@ -445,6 +542,23 @@ async def main(args, configs):
         if status.get('revision', 1) < 9 and (camera_suite or any(
                 c.get(k, default) != default for c in configs for k, default in R9_WIRE_DEFAULTS.items())):
             raise RuntimeError('PowerBench revision 9 required for camera and history experiments')
+        ble_suite = args.action == 'sweep' and args.modes[0] in BLE_SUITES
+        mic_suite = args.action == 'sweep' and args.modes[0] in MIC_SUITES
+        if status.get('revision', 1) < 12 and (mic_suite or any(
+                c.get('apb') or c.get('work') == 4 or (c.get('mic') and c.get('pm')) for c in configs)):
+            raise RuntimeError('PowerBench revision 12 required for PM microphone experiments')
+        r11_suite = ble_suite and args.modes[0] in BLE_R11
+        if status.get('revision', 1) < 11 and (r11_suite or any(
+                c.get(k) for c in configs for k in R11_WIRE_DEFAULTS)):
+            raise RuntimeError('PowerBench revision 11 required for BLE wake experiments')
+        need_assessment = any(c.get('bnoeval') for c in configs) or (r11_suite and args.modes[0] == 'blewake')
+        if need_assessment and not status.get('ble_assess_available'):
+            raise RuntimeError('BLE channel assessment control requires the R11 PM build')
+        if status.get('revision', 1) < 10 and (ble_suite or any(
+                c.get('work') == 3 or c.get('interval', 0) > 100 or
+                (c['mode'] == 10 and c.get('batch', 1) > 1) or
+                any(c.get(k) for k in R10_WIRE_DEFAULTS) for c in configs)):
+            raise RuntimeError('PowerBench revision 10 required for BLE experiments and fixed payloads')
         if any(c['pm'] for c in configs) and not status.get('pm_available'):
             raise RuntimeError('Automatic Light Sleep requires the PM + tickless IDF build')
         if any(c.get('active') for c in configs):
@@ -467,8 +581,15 @@ async def main(args, configs):
                     raise
                 finally:
                     print(json.dumps(row, ensure_ascii=False), file=file, flush=True)
-                    print(json.dumps({k: v for k, v in row.items() if k != 'flow_fields'},
+                    print(json.dumps({k: v for k, v in row.items() if k not in ('flow_fields', 'ble_arrival_ms')},
                                      ensure_ascii=False), flush=True)
+                if ble_suite and cfg['mode'] == 10 and 'device' in row:
+                    d = row['device']
+                    print(f"#{index} BLE 请求 {cfg['interval']} ms / latency {cfg.get('latency', 0)}，"
+                          f"实际 {d['interval_units']*1.25:g} ms / latency {d['ble_latency']}，"
+                          f"PHY {d['tx_phy']}M/{d['rx_phy']}M，"
+                          f"轻睡 {d['sleep_us']/(cfg['seconds']*10000):.1f}%，"
+                          f"接收 {row['received']}，{' | '.join(row['issues']) or 'OK'}", flush=True)
                 if row['issues'] and not args.keep_going:
                     raise RuntimeError('Check issues before continuing, or use --keep-going')
 
@@ -506,7 +627,7 @@ def cli():
     p.add_argument('--wifi-active-ms', type=int, default=0,
                    help='B8 min/max WiFi active time in ms (0 SDK default, 8..60 explicit)')
     p.add_argument('--batch-frames', type=int, choices=range(1,17), default=1,
-                   help='B8 retain pipeline upload batch size')
+                   help='B8/B10 retain pipeline upload batch size')
     p.add_argument('--group-frames', type=int, choices=range(1,17), default=1,
                    help='B8/B15 retain clustered capture size')
     p.add_argument('--work', choices=WORK, default='full', help='standby = no capture, connected = no upload')
@@ -524,8 +645,21 @@ def cli():
     p.add_argument('--start-case', type=int, default=1)
     p.add_argument('--end-case', type=int)
     p.add_argument('--ble-phy', type=int, choices=(0, 2), default=0, help='0 auto, 2 request 2M PHY and DLE')
-    p.add_argument('--ble-interval-ms', type=int, choices=[0, *range(10,101,5)], default=0)
+    p.add_argument('--ble-interval-ms', type=int, choices=[0, *range(10,201,5)], default=0)
+    p.add_argument('--ble-latency', type=int, choices=range(32), default=0,
+                   help='B10 peripheral latency in connection events, requires an interval')
+    p.add_argument('--ble-tx-dbm', type=int, choices=range(-12,10,3), help='B10 connection TX power')
+    p.add_argument('--ble-send-sleep', action='store_true', help='Allow modem sleep during BLE enqueue')
+    p.add_argument('--ble-no-assess', action='store_true', help='B10 disable local channel assessment at init')
+    p.add_argument('--ble-release-cpu', action='store_true', help='B10 release capture CPU lock before TX drains')
+    p.add_argument('--ble-large-mbuf', action='store_true', help='Allocate notifications from the larger NimBLE pool')
+    p.add_argument('--ble-pace', type=int, choices=(0, 2, 4, 8, 16), default=0,
+                   help='Yield 1 ms every N notifications, 0 for backpressure only')
+    p.add_argument('--fixed-bytes', type=int, default=0, help='B8/B10 fixed test bytes per capture, 512..16384')
+    p.add_argument('--ble-central', choices=('off', 'hci', 'sudo'), default='off',
+                   help='Optional Linux B10 per-link hcitool lecup, sudo uses sudo -n for that command only')
     p.add_argument('--mic', action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument('--apb-lock', action='store_true', help='PM reference with APB lock and microphone off')
     p.add_argument('--tx-dbm', type=float, choices=[2, 5, 7, 8.5, 11, 13, 15, 17, 18.5, 19, 19.5], default=19.5)
     p.add_argument('--port', type=int, default=0, help='Local TCP port, 0 for automatic')
     p.add_argument('--wifi-pull', action='store_true', help='B8 PC initiates TCP to ESP32 (default port 18090)')

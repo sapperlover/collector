@@ -140,7 +140,7 @@ class RevisionEightControls(unittest.TestCase):
             ('B15', '--wifi-active-ms', '20'),
             ('B8', '--wifi-active-ms', '20'),
             ('B8', '--camera-off', 'retain', '--wifi-ps', 'burst', '--wifi-active-ms', '20'),
-            ('B10', '--camera-off', 'retain', '--pipeline', '--batch-frames', '2'),
+            ('B10', '--camera-off', 'retain', '--batch-frames', '2'),
             ('B8', '--camera-off', 'retain', '--batch-frames', '2'),
             ('B8', '--camera-off', 'retain', '--pipeline', '--batch-frames', '2'),
             ('B8', '--camera-off', 'retain', '--pipeline', '--wifi-sleep', '--batch-frames', '2',

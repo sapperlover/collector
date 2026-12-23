@@ -11,14 +11,20 @@ OFF = ('default', 'clock', 'standby', 'retain')
 SIZES = ('qvga', 'vga', '128x128', '384x384')
 DIMENSIONS = ((320, 240), (640, 480), (128, 128), (384, 384))
 PS = ('off', 'min', 'max', 'burst')
-WORK = ('full', 'standby', 'connected')
+WORK = ('full', 'standby', 'connected', 'ble-idle', 'pm-idle')
 PAYLOAD = ('jpeg', 'gray', 'flow', 'dummy512', 'dummy1024')
 EXPOSURES = ('auto', 'warm', 'lock', 'short')
 R9_DEFAULTS = dict(wait_low=False, exposure='auto', cache_kib=0, send_every=1, replay_every=0)
+R10_DEFAULTS = dict(ble_latency=0, ble_tx_dbm=None, ble_send_sleep=False, ble_pace=0, ble_large_mbuf=False,
+                    fixed_bytes=0)
+R11_DEFAULTS = dict(ble_release_cpu=False, ble_no_assess=False)
 CAMERA_SUITES = ('camcpu', 'camexp', 'history', 'camcombo')
+MIC_SUITES = ('miccheck', 'micwifi', 'micble')
+BLE_R11 = ('blewake', 'blegap', 'blepm', 'bleverify')
+BLE_SUITES = ('bleidle', 'blelink', 'bletx', 'blebytes', 'blebatch', *BLE_R11)
 SUITES = ('simple', 'p0', 'p1', 'links', 'grid', 'eco', 'tune', 'tune-core',
           'breakdown', 'flow', 'optimize', 'sleep', 'radio', 'clustered', 'placement',
-          'scaling', 'linkscale', 'batch', *CAMERA_SUITES)
+          'scaling', 'linkscale', 'batch', *CAMERA_SUITES, *MIC_SUITES, *BLE_SUITES)
 
 
 def config(args, label, **overrides):
@@ -32,7 +38,8 @@ def config(args, label, **overrides):
     idle = cpu if idle is None else idle
     off, kbps = OFF.index(option('camera_off')), option('max_kbps')
     quality, size = option('quality'), option('size')
-    if mode in (0, 13) and args.mic:
+    mic = option('mic')
+    if mode in (0, 13) and mic:
         raise ValueError(f'{label} cannot run the microphone')
     if not 0.001 <= fps <= 20 or not 6 <= quality <= 50 or size not in SIZES:
         raise ValueError(f'Check fps (0.001..20), quality (6..50), size {SIZES}')
@@ -80,6 +87,9 @@ def config(args, label, **overrides):
     gap, interval = option('ble_gap_ms'), option('ble_interval_ms')
     if gap != 4 and mode not in (10, 12):
         raise ValueError('--ble-gap-ms requires B10/B12')
+    if (not isinstance(interval, int) or isinstance(interval, bool)
+            or not (interval == 0 or (10 <= interval <= 200 and interval % 5 == 0))):
+        raise ValueError('--ble-interval-ms requires 0 or 10..200 in steps of 5')
     if interval and mode not in (10, 12, 16):
         raise ValueError('--ble-interval-ms requires B10/B12/B16')
     xclk, pll = option('xclk_mhz'), option('pll_div')
@@ -97,8 +107,12 @@ def config(args, label, **overrides):
         raise ValueError('--batch-frames requires 1..16')
     if batch > depth:
         raise ValueError('--batch-frames cannot exceed --queue-depth')
-    if batch > 1 and (mode != 8 or off != 3 or not pipe or ps not in (1, 2) or work != 0 or kbps):
-        raise ValueError('--batch-frames > 1 requires B8 retain pipeline min/max WiFi PS, full work and no bitrate cap')
+    if batch > 1 and (mode not in (8, 10) or off != 3 or not pipe or work != 0 or kbps
+                      or (mode == 8 and ps not in (1, 2))
+                      or (mode == 10 and payload != 0)):
+        raise ValueError(
+            '--batch-frames > 1 requires B8/B10 retain pipeline full work without a bitrate cap'
+            ' (B8 needs min/max WiFi PS, B10 needs JPEG)')
     if not isinstance(group, int) or not 1 <= group <= 16:
         raise ValueError('--group-frames requires 1..16')
     if group > 1 and (mode not in (8, 15) or off != 3 or kbps or work == 1):
@@ -117,8 +131,11 @@ def config(args, label, **overrides):
         raise ValueError('Dummy packets require a sender')
     if payload >= 2 and period >= args.seconds * 1000:
         raise ValueError('At least two frames are needed for a motion pair')
-    if pm and (work == 1 or cpu <= idle or args.mic or not gate or (mode == 8 and not ps)):
-        raise ValueError('Auto sleep needs XCLK gating, lower idle clock, mic off and WiFi PS for B8')
+    if pm and (work == 1 or cpu <= idle or not gate or (mode == 8 and not ps)):
+        raise ValueError('Auto sleep needs XCLK gating, lower idle clock and WiFi PS for B8')
+    apb = extra('apb_lock', False)
+    if apb and (not pm or mic):
+        raise ValueError('--apb-lock requires --auto-sleep with mic off')
     wait_low = extra('wait_low', False)
     exposure_value = extra('exposure', 'auto')
     cache_kib = extra('cache_kib', 0)
@@ -159,13 +176,67 @@ def config(args, label, **overrides):
     if replay_every and (cache_kib == 0 or send_every <= 1 or depth < send_every):
         raise ValueError(
             '--replay-every requires --cache-kib > 0, --send-every > 1 and --queue-depth >= --send-every')
-    result = dict(mode=mode, seconds=args.seconds, period=period, mic=int(args.mic),
+    ble_latency = extra('ble_latency', 0)
+    ble_tx_dbm = extra('ble_tx_dbm', None)
+    send_sleep = extra('ble_send_sleep', False)
+    ble_pace = extra('ble_pace', 0)
+    large_mbuf = extra('ble_large_mbuf', False)
+    release = extra('ble_release_cpu', False)
+    no_assess = extra('ble_no_assess', False)
+    if not isinstance(release, bool) or not isinstance(no_assess, bool):
+        raise ValueError('BLE CPU release and channel assessment flags require booleans')
+    if no_assess and mode != 10:
+        raise ValueError('--ble-no-assess requires B10')
+    if release and (mode != 10 or not pipe or not pm or work or payload or batch != 1):
+        raise ValueError('--ble-release-cpu requires B10 full JPEG pipeline with auto sleep and batch=1')
+    if not isinstance(large_mbuf, bool):
+        raise ValueError('--ble-large-mbuf requires a boolean')
+    fixed_bytes = extra('fixed_bytes', 0)
+    if (not isinstance(ble_latency, int) or isinstance(ble_latency, bool)
+            or not 0 <= ble_latency <= 31):
+        raise ValueError('--ble-latency requires 0..31')
+    if (not isinstance(send_sleep, (bool, int))
+            or send_sleep not in (0, 1, False, True)):
+        raise ValueError('--ble-send-sleep requires a boolean')
+    send_sleep = bool(send_sleep)
+    if ble_tx_dbm is not None and (
+            not isinstance(ble_tx_dbm, int) or isinstance(ble_tx_dbm, bool)
+            or ble_tx_dbm not in range(-12, 10, 3)):
+        raise ValueError('--ble-tx-dbm requires -12..9 in steps of 3')
+    if (not isinstance(ble_pace, int) or isinstance(ble_pace, bool)
+            or ble_pace not in (0, 2, 4, 8, 16)):
+        raise ValueError('--ble-pace requires 0, 2, 4, 8 or 16')
+    if (not isinstance(fixed_bytes, int) or isinstance(fixed_bytes, bool)
+            or not (fixed_bytes == 0 or 512 <= fixed_bytes <= 16384)):
+        raise ValueError('--fixed-bytes requires 0 or 512..16384')
+    if (ble_latency or ble_tx_dbm is not None or send_sleep or ble_pace or large_mbuf) and mode != 10:
+        raise ValueError('New BLE controls require B10')
+    if ble_latency and (not interval or interval * (1 + ble_latency) >= 2000):
+        raise ValueError(
+            '--ble-latency > 0 requires --ble-interval-ms > 0 and interval * (1 + latency) < 2000')
+    if ble_pace and gap != 0:
+        raise ValueError('--ble-pace requires --ble-gap-ms 0')
+    if work == 3 and (mode != 10 or off != 3 or not gate or not pm or cpu <= idle
+                      or payload != 0 or mic or batch != 1 or fixed_bytes != 0):
+        raise ValueError(
+            'ble-idle requires B10 retain with XCLK gate, auto sleep and lower idle clock,'
+            ' JPEG payload, mic off, batch=1 and no fixed bytes')
+    if fixed_bytes and (
+            mode not in (8, 10) or off != 3 or work != 0 or not pipe or payload != 0
+            or kbps or waitlow or exposure or cache_kib or send_every != 1 or replay_every):
+        raise ValueError(
+            '--fixed-bytes requires B8/B10 retain full pipeline JPEG without a bitrate cap or R9 controls')
+    if work == 4 and (not pm or payload or group != 1 or waitlow or exposure or cache_kib):
+        raise ValueError('pm-idle requires auto sleep without camera overrides')
+    result = dict(mode=mode, seconds=args.seconds, period=period, mic=int(mic),
                   work=work, payload=payload, depth=depth, gate=int(gate), pm=int(pm),
                   ps=ps, listen=listen or 0, gap=gap, interval=interval, pipe=int(pipe), phy=phy, pull=int(pull),
                   xclk=xclk, pll=pll, tx=int(option('tx_dbm') * 4),
                   vga=SIZES.index(size), quality=quality, threshold=args.threshold,
                   cpu=cpu, idle=idle, off=off, sensor=round(sensor*1000), kbps=kbps,
                   active=active, batch=batch, group=group)
+    if apb:
+        result['apb'] = 1
     if waitlow:
         result['waitlow'] = waitlow
     if exposure:
@@ -176,6 +247,22 @@ def config(args, label, **overrides):
         result['stride'] = int(send_every)
     if replay_every:
         result['replay'] = int(replay_every)
+    if ble_latency:
+        result['latency'] = int(ble_latency)
+    if ble_tx_dbm is not None:
+        result['btx'] = (ble_tx_dbm + 24) // 3
+    if send_sleep:
+        result['bsave'] = 1
+    if ble_pace:
+        result['pace'] = int(ble_pace)
+    if large_mbuf:
+        result['bpool'] = 1
+    if release:
+        result['brel'] = 1
+    if no_assess:
+        result['bnoeval'] = 1
+    if fixed_bytes:
+        result['fixed'] = int(fixed_bytes)
     return result
 
 
@@ -188,16 +275,22 @@ def grid_values(raw, cast):
 
 def suite(args, name):
     """Fixed matched pairs plus a separately requested Cartesian sweep."""
+    if getattr(args, 'apb_lock', False):
+        raise ValueError('--apb-lock is for run. miccheck varies it automatically')
+    if getattr(args, 'ble_release_cpu', False) and name != 'bleverify':
+        raise ValueError('--ble-release-cpu is for run or bleverify. blepm varies it automatically')
+    if getattr(args, 'ble_no_assess', False) and name not in ('blegap', 'blepm', 'bleverify'):
+        raise ValueError('--ble-no-assess is for run, blegap, blepm or bleverify. blewake varies it automatically')
     rows = []
     def add(mode, **changes):
         if name != 'grid':
-            changes = R9_DEFAULTS | changes
+            changes = R11_DEFAULTS | R10_DEFAULTS | R9_DEFAULTS | changes
         rows.append(config(args, f'B{mode}', **changes))
 
     if name in ('breakdown', 'optimize', 'flow', 'sleep', 'radio', 'clustered', 'placement',
-                'scaling', 'linkscale', 'batch', *CAMERA_SUITES):
+                'scaling', 'linkscale', 'batch', *CAMERA_SUITES, *BLE_SUITES, *MIC_SUITES):
         if args.mic:
-            raise ValueError('Fixed measurement suites require mic off')
+            raise ValueError('Fixed measurement suites set the mic internally. Omit --mic')
 
         def case(mode, fps=1, **overrides):
             fixed = dict(size='384x384', quality=10, fps=fps, camera_off='retain',
@@ -211,7 +304,28 @@ def suite(args, name):
                          wifi_active_ms=0, batch_frames=1, group_frames=1)
             add(mode, **(fixed | overrides))
 
-        if name == 'breakdown':
+        if name in MIC_SUITES:
+            # Reverse order within each pair to balance gradual drift.
+            def paired(mode, fps, order='ACCA', **changes):
+                for condition in order:
+                    case(mode, fps, auto_sleep=True, gate_xclk=True, mic=condition == 'C',
+                         apb_lock=condition == 'B', **changes)
+            if name == 'miccheck':
+                paired(15, 1, 'ABCCBA', work='pm-idle')
+                for fps in (1, 4):
+                    paired(15, fps)
+            elif name == 'micwifi':
+                wifi = dict(tx_dbm=11, wifi_ps='max', listen_interval=5, wifi_active_ms=8)
+                for fps, batch in ((4, 1), (1, 1), (4, 4)):
+                    paired(8, fps, batch_frames=batch, **wifi)
+                # Extra 8000 bytes per 250 ms models 16 kHz mono PCM piggybacked
+                # on four transfers/s. Never send audio or mix in real JPEGs.
+                for size in (8192, 16192, 16192, 8192):
+                    paired(8, 4, 'C', fixed_bytes=size, **wifi)
+            else:
+                for fps in (4, 1):
+                    paired(10, fps, ble_latency=15, ble_tx_dbm=3)
+        elif name == 'breakdown':
             for cpu in (80, 240):
                 case(1, size='vga', camera_off='standby', cpu_mhz=cpu, idle_mhz=cpu)
             for mode in (15, 8, 10):
@@ -351,6 +465,96 @@ def suite(args, name):
                     case(8, 4, size=size, payload=payload, gate_xclk=True,
                          auto_sleep=True, wifi_active_ms=8, batch_frames=4,
                          group_frames=group)
+        elif name in BLE_SUITES:
+            ble_latency = getattr(args, 'ble_latency', 0)
+            ble_latency = 0 if ble_latency is None else ble_latency
+            ble_interval = getattr(args, 'ble_interval_ms', 0) or 15
+
+            def b10(fps=1, **overrides):
+                case(10, fps, gate_xclk=True, auto_sleep=True, **overrides)
+
+            def linked(**overrides):
+                return dict(ble_latency=ble_latency, ble_interval_ms=ble_interval) | overrides
+
+            def reused(**overrides):
+                return linked(ble_send_sleep=getattr(args, 'ble_send_sleep', False),
+                              ble_large_mbuf=getattr(args, 'ble_large_mbuf', False),
+                              ble_tx_dbm=getattr(args, 'ble_tx_dbm', None),
+                              ble_pace=getattr(args, 'ble_pace', 0)) | overrides
+
+            if name in BLE_R11:
+                # The same reference as blebytes #6. R11 sweeps hold TX,
+                # queue depth, camera and the capture cadence fixed per pair.
+                ref = dict(ble_interval_ms=15, ble_latency=15, ble_tx_dbm=3)
+                chosen = ref | dict(ble_no_assess=getattr(args, 'ble_no_assess', False))
+                if getattr(args, 'ble_interval_ms', 0) or ble_latency:
+                    chosen.update(linked())
+                if name == 'blewake':
+                    # ABBA at 8 KiB, then isolate camera-only and tiny uploads.
+                    for size, disable in ((8192, False), (8192, True), (8192, True), (8192, False),
+                                          (0, False), (0, True), (512, True), (512, False)):
+                        b10(**ref, ble_no_assess=disable, fixed_bytes=size,
+                            work='full' if size else 'connected')
+                elif name == 'blegap':
+                    links = [(15, 15), (30, 7), (60, 3), (120, 1)]
+                    for size, pairs in ((8192, links), (512, links[::-1])):
+                        for ms, latency in pairs:
+                            b10(**(chosen | dict(ble_interval_ms=ms, ble_latency=latency)),
+                                fixed_bytes=size)
+                    b10(**ref, ble_no_assess=chosen['ble_no_assess'], fixed_bytes=8192)
+                elif name == 'blepm':
+                    # Cross capture lock release and BT modem sleep permission.
+                    for release, sleep in ((False, False), (True, False), (True, True),
+                                           (False, True), (False, False)):
+                        b10(**chosen, fixed_bytes=8192, ble_release_cpu=release, ble_send_sleep=sleep)
+                else:  # bleverify: interleave the selected settings with the original on real JPEG.
+                    chosen.update(ble_release_cpu=getattr(args, 'ble_release_cpu', False),
+                                  ble_send_sleep=getattr(args, 'ble_send_sleep', False))
+                    for fps in (1, 4):
+                        for settings in (ref, chosen, chosen, ref):
+                            b10(fps, **settings)
+                    if rows[0] == rows[1]:
+                        raise ValueError('bleverify needs a different candidate, e.g. --ble-no-assess')
+            elif name == 'bleidle':
+                for latency in (0, 1, 3, 7, 15, 31):
+                    b10(1, work='ble-idle', ble_interval_ms=15, ble_latency=latency)
+                for interval in (30, 60, 100, 200):
+                    b10(1, work='ble-idle', ble_interval_ms=interval, ble_latency=0)
+                b10(1, work='ble-idle', ble_interval_ms=15, ble_latency=0)
+            elif name == 'blelink':
+                # With no candidate supplied avoid accidentally duplicating
+                # the 15 ms / latency 0 controls for both frame rates.
+                if not ble_latency and not getattr(args, 'ble_interval_ms', 0):
+                    ble_latency = 7
+                for fps in (1, 4):
+                    case(15, fps, gate_xclk=True, auto_sleep=True)
+                    for work in ('connected', 'full'):
+                        b10(fps, work=work, ble_latency=0, ble_interval_ms=15)
+                        b10(fps, work=work, ble_latency=ble_latency,
+                            ble_interval_ms=ble_interval)
+            elif name == 'bletx':
+                b10(4, **linked())
+                b10(4, **linked(ble_send_sleep=True))
+                for pace in (4, 8, 16):
+                    b10(4, **linked(ble_pace=pace))
+                for tx_dbm in (9, 3, 0, -6, -12):
+                    b10(4, **linked(ble_tx_dbm=tx_dbm))
+                b10(4, **linked(ble_large_mbuf=True))
+                b10(4, **linked(ble_large_mbuf=True, ble_send_sleep=True))
+            elif name == 'blebytes':
+                sizes = (512, 1024, 2048, 4096, 8192, 16384)
+                b10(1, **reused(work='connected'))
+                for fixed_bytes in sizes:
+                    b10(1, **reused(fixed_bytes=fixed_bytes))
+                b8 = dict(gate_xclk=True, auto_sleep=True, wifi_ps='max',
+                          listen_interval=5, wifi_active_ms=8, tx_dbm=11, wifi_pull=True)
+                case(8, 1, **b8, work='connected')
+                for fixed_bytes in sizes:
+                    case(8, 1, **b8, fixed_bytes=fixed_bytes)
+            else:  # blebatch
+                for fps, batches in ((1, (1, 2)), (4, (1, 2, 4))):
+                    for batch in batches + batches[::-1]:
+                        b10(fps, **reused(batch_frames=batch))
         else:
             for fps, mode, auto in product((1, 4), (15, 8, 10), (False, True)):
                 case(mode, fps, gate_xclk=True, auto_sleep=auto)

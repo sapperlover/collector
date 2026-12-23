@@ -32,7 +32,7 @@ NetworkClient sink;
 bool pending, maintenance;
 uint32_t maintenanceEnd;
 constexpr unsigned version = 1;
-enum Work { Full, Standby, Connected };
+enum Work { Full, Standby, Connected, BleIdle, PmIdle };
 enum Payload { Jpeg, Gray, Flow, Dummy512, Dummy1024 };
 constexpr int maxDepth = 16;
 
@@ -47,9 +47,11 @@ struct Run {
   uint32_t cutoff, budgetSkipped, sleeps, ackErrors;
   int cpu, idle, sensor, kbps, off, hts, vts, vsync;
   uint32_t gateMs, idleMs, alignMs;
-  int xclk, pllDiv, listen, gap, interval, mtu, intervalUnits;
-  uint32_t retries, sendMs, maxSendMs, stale, activeMs;
-  int pipe, pull, phy, txPhy, rxPhy, phyRc, dleRc;
+  int xclk, pllDiv, listen, gap, interval, fixed;
+  BleConfig ble;
+  BleStats link;
+  uint32_t sendMs, maxSendMs, stale, activeMs;
+  int pipe, pull, phy;
   uint32_t queueDrops, queuePeak, queueWaitMs, connections;
   int work, payload, depth, gate, autoSleep;
   uint32_t oversize, flows, validVectors, maxFlowUs, rejected;
@@ -61,6 +63,8 @@ struct Run {
   uint32_t lowStarts, lowEnds, waitMaxUs, longWait[3];
   uint64_t waitUs, dmaUs, captureBytes, cacheUs;
   uint32_t cached, cacheUsed, oldest, cacheMiss, replayed;
+  int apb;
+  MicCounts audio;
 };
 // All experiments return via timer wake. No experiment writes NVS.
 RTC_DATA_ATTR Run run;
@@ -94,6 +98,13 @@ bool startPm() {
   cfg.light_sleep_enable = true;
   if (esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "capture", &cpuLock) != ESP_OK ||
       esp_pm_lock_acquire(cpuLock) != ESP_OK || esp_pm_configure(&cfg) != ESP_OK) return false;
+  // Match the default PDM RX driver's lock without enabling I2S. Like
+  // cpuLock this lives until the post-run reset, outside the measured gate.
+  if (run.apb) {
+    esp_pm_lock_handle_t ref;
+    if (esp_pm_lock_create(ESP_PM_APB_FREQ_MAX, 0, "mic_ref", &ref) != ESP_OK ||
+        esp_pm_lock_acquire(ref) != ESP_OK) return false;
+  }
   sleepContext.sleep_request_result = ESP_FAIL;
   esp_sleep_set_sleep_context(&sleepContext);
   esp_pm_sleep_cbs_register_config_t cb{};
@@ -201,14 +212,21 @@ void stopWifi() {
   esp_deep_sleep_start();
 }
 void joinSender();
+MicCounts audioStart;
+bool audioGate;
 [[noreturn]] void finish(const char *error = nullptr) {
+  if (audioGate) {
+    MicCounts end = micCounts();
+    run.audio = {end.samples - audioStart.samples, end.errors - audioStart.errors,
+                 end.overflows - audioStart.overflows, end.changing - audioStart.changing};
+  }
   joinSender();
   if (error) strlcpy(run.failure, error, sizeof(run.failure));
   run.resume = false;
   if (!cameraOff(run.off == 3) && !error) strlcpy(run.failure, "camera_stop", sizeof(run.failure));
   micOff();
   if (bleMode()) {
-    benchBleStats(run.mtu, run.intervalUnits, run.retries, run.txPhy, run.rxPhy);
+    benchBleStats(run.link);
     benchBleEnd();
   }
   stopWifi();
@@ -307,7 +325,7 @@ constexpr uint32_t replayFlag = 1UL << 31;
 
 void flushBatch() {
   if (!stagedCount) return;
-  if (run.mode == 8) ++run.bursts;
+  ++run.bursts;
   for (int i = 0; i < stagedCount; ++i)
     xQueueSend(readyQ, &staged[i], portMAX_DELAY);
   stagedCount = 0;
@@ -379,13 +397,19 @@ void stage(Packet *packet, uint32_t seq) {
 
 void enqueue(camera_fb_t *fb) {
   Packet *packet;
-  if (fb->len > (run.payload ? 1024 : maxJpeg)) { ++run.oversize; return; }
+  if (!run.fixed && fb->len > (run.payload ? 1024 : maxJpeg)) { ++run.oversize; return; }
   if (xQueueReceive(freeQ, &packet, 0) != pdTRUE) {
     ++run.queueDrops;
     return;
   }
-  memcpy(packet->frame.buf, fb->buf, fb->len);
-  packet->frame.len = fb->len;
+  if (run.fixed) {
+    // Keep acquisition unchanged; replace only the transmitted bytes.
+    packet->frame.len = run.fixed;
+    memset(packet->frame.buf, run.captured & 255, run.fixed);
+  } else {
+    memcpy(packet->frame.buf, fb->buf, fb->len);
+    packet->frame.len = fb->len;
+  }
   stage(packet, run.captured);
   if (!run.replay) return;
   // Send live first, then fill the previous interval's holes, excluding
@@ -588,13 +612,13 @@ void experiment() {
   if (bleMode()) {
     char name[24];
     snprintf(name, sizeof(name), "PowerBench-%08x", (unsigned)run.id);
-    if (!benchBleBegin(name)) finish("ble_init");
+    if (!benchBleBegin(name, run.ble.noAssess)) finish("ble_init");
   }
   if (run.off && (run.mode < 4 || run.mode == 13)) {
     if (!cameraOn(run.vga, run.quality, false, run.xclk, run.pllDiv)) finish("camera_prime");
     if (!cameraOff(run.off == 2)) finish("camera_stop");
   }
-  if (run.mic && !wakeMode() && !micOn()) finish("mic_init");
+  if (run.mic && !wakeMode() && !micOn(run.autoSleep)) finish("mic_init");
   if ((continuous() || run.off == 3) &&
       !cameraOn(run.vga, run.quality, continuous(), run.xclk, run.pllDiv, run.payload != Jpeg)) finish("camera_init");
   if (run.exposure && !prepareExposure(run.exposure, run.hts, run.vts, run.lines, run.gain16))
@@ -613,7 +637,11 @@ void experiment() {
   if (bleMode() && run.mode != 3) {
     while (!benchBleReady(true) && nowMs() < run.start) delay(20);
     if (!benchBleReady(true)) finish("ble_not_ready");
-    benchBleConfigure(run.gap, run.interval, run.phy, run.phyRc, run.dleRc);
+    benchBleConfigure(run.gap, run.interval, run.phy, run.ble, run.link);
+    if (run.mode == 10 && run.start - nowMs() > 6500) {
+      delay(1500);
+      if (run.start - nowMs() > 5000) benchBleConfirm(run.interval, run.phy, run.link);
+    }
   }
   if (run.pipe && !startSender()) finish("sender_init");
   if (run.cache) {
@@ -628,12 +656,32 @@ void experiment() {
   if (run.active) esp_wifi_set_sleep_min_active_time(run.active * 1000U);
 #endif
   if (run.mode == 8) run.rssiStart = WiFi.RSSI();
+  if (bleMode() && run.mode != 3) {
+    waitUntil(run.start - 500);
+    benchBleSample(run.link.start);
+  }
   if (nowMs() > run.start) finish("setup_overrun");
   waitUntil(run.start);
+  if (run.mic && run.autoSleep) {
+    audioStart = micCounts();
+    audioGate = true;
+  }
   if (run.mode == 0) { ++run.sleeps; sleepUntil(run.finish); }
   if (run.mode == 13) { lightUntil(run.finish); finish(); }
   if (wakeMode()) intermittentWake();
   if (bleMode() && !benchBleReady(run.mode != 3)) finish("ble_not_ready");
+  if (run.work == BleIdle || run.work == PmIdle) {
+    // Release the capture lock for the entire gate. No camera, poll timer
+    // or periodic RSSI reads to interfere with long peripheral latency.
+    if (!clockMHz(run.idle)) finish("idle_clock");
+    waitUntil(run.finish);
+    if (!clockMHz(run.cpu)) finish("cpu_restore");
+    if (run.mode == 8) {
+      run.rssiEnd = WiFi.RSSI();
+      if (!WiFi.isConnected() || !sink.connected()) finish("wifi_lost");
+    }
+    finish(bleMode() && !benchBleReady(true) ? "ble_lost" : nullptr);
+  }
   if (continuous()) {
     // Discard completed buffers left over from setup before starting the gate.
     for (int n = 0; n < 2 && esp_camera_available_frames(); ++n) {
@@ -665,7 +713,10 @@ void experiment() {
     bool due = cold && nowMs() >= run.next;
     if (cold && !due) {
       int64_t until = min(run.next, run.finish);
-      if (senderLive && run.idle != run.cpu) {
+      // With brel the camera is already in standby with XCLK gated.
+      // The TX task owns a PSRAM copy. Let PM idle during its backoff
+      // without changing the sender, its deadline or the next capture.
+      if (senderLive && run.idle != run.cpu && !run.ble.release) {
         while (uxQueueMessagesWaiting(freeQ) + stagedCount != run.depth) {
           int64_t left = until - nowMs();
           if (left <= 0) break;
@@ -673,7 +724,12 @@ void experiment() {
         }
       }
       if (run.idle != run.cpu && until - nowMs() > 5) {
+        bool busy = run.ble.release && uxQueueMessagesWaiting(freeQ) + stagedCount != run.depth;
         if (!clockMHz(run.idle)) finish("idle_clock");
+        if (run.ble.release) {
+          ++run.link.releases;
+          if (busy) ++run.link.busyReleases;
+        }
         uint32_t before = millis();
         waitUntil(until);
         run.idleMs += millis() - before;
@@ -744,7 +800,15 @@ void startRun() {
   cfg.xclk = optionalParam("xclk", 10, 20, 20);
   cfg.pllDiv = optionalParam("pll", 1, 2, 1);
   cfg.gap = optionalParam("gap", 0, 10, 4);
-  cfg.interval = optionalParam("interval", 0, 100, 0);
+  cfg.interval = optionalParam("interval", 0, 200, 0);
+  cfg.ble.latency = optionalParam("latency", 0, 31, 0);
+  cfg.ble.txLevel = optionalParam("btx", 0, 11, 0);
+  cfg.ble.sendSleep = optionalParam("bsave", 0, 1, 0);
+  cfg.ble.pace = optionalParam("pace", 0, 16, 0);
+  cfg.ble.large = optionalParam("bpool", 0, 1, 0);
+  cfg.ble.release = optionalParam("brel", 0, 1, 0);
+  cfg.ble.noAssess = optionalParam("bnoeval", 0, 1, 0);
+  cfg.fixed = optionalParam("fixed", 0, 16384, 0);
   cfg.listen = optionalParam("listen", 0, 10, 0);
   cfg.cpu = optionalParam("cpu", 80, 240, 240);
   cfg.idle = optionalParam("idle", 80, 240, cfg.cpu);
@@ -754,13 +818,14 @@ void startRun() {
   cfg.seconds = param("seconds", 3, 3600);
   cfg.period = param("period", 50, 3600000);
   cfg.mic = param("mic", 0, 1);
+  cfg.apb = optionalParam("apb", 0, 1, 0);
   cfg.powerSave = param("ps", 0, 3);
   cfg.tx = param("tx", 8, 78);
   cfg.vga = param("vga", 0, 3);
   cfg.pipe = optionalParam("pipe", 0, 1, 0);
   cfg.pull = optionalParam("pull", 0, 1, 0);
   cfg.phy = optionalParam("phy", 0, 2, 0);
-  cfg.work = optionalParam("work", Full, Connected, Full);
+  cfg.work = optionalParam("work", Full, PmIdle, Full);
   cfg.payload = optionalParam("payload", Jpeg, Dummy1024, Jpeg);
   cfg.depth = optionalParam("depth", 1, maxDepth, 4);
   cfg.gate = optionalParam("gate", 0, 1, 0);
@@ -788,6 +853,23 @@ void startRun() {
       (cfg.off == 3 && !cold) || (cfg.vga >= 2 && cfg.mode == 11) ||
       (cfg.vga == 3 && cfg.off != 3) ||
       cfg.work < 0 || cfg.payload < 0 || cfg.gate < 0 || cfg.autoSleep < 0 ||
+      (cfg.work == BleIdle && (cfg.mode != 10 || !cfg.autoSleep || cfg.payload || cfg.mic)) ||
+      (cfg.work == PmIdle && (!cfg.autoSleep || cfg.payload || cfg.group != 1 ||
+                             cfg.waitLow || cfg.cache || cfg.exposure)) ||
+      cfg.apb < 0 || (cfg.apb && (!cfg.autoSleep || cfg.mic)) ||
+      cfg.ble.release < 0 || cfg.ble.noAssess < 0 ||
+      (cfg.ble.noAssess && (!BENCH_BLE_ASSESS || cfg.mode != 10)) ||
+      (cfg.ble.release && (cfg.mode != 10 || !cfg.pipe || !cfg.autoSleep ||
+                           cfg.work != Full || cfg.payload != Jpeg || cfg.batch != 1)) ||
+      ((cfg.ble.latency || cfg.ble.txLevel || cfg.ble.sendSleep || cfg.ble.pace || cfg.ble.large) &&
+       cfg.mode != 10) || cfg.ble.large < 0 ||
+      cfg.ble.latency < 0 || (cfg.ble.latency && !cfg.interval) ||
+      cfg.interval * (cfg.ble.latency + 1) >= 2000 ||
+      (cfg.ble.txLevel && cfg.ble.txLevel < 4) || cfg.ble.sendSleep < 0 ||
+      (cfg.ble.pace && (cfg.gap || (cfg.ble.pace != 2 && cfg.ble.pace != 4 &&
+                                    cfg.ble.pace != 8 && cfg.ble.pace != 16))) ||
+      (cfg.fixed && (cfg.fixed < 512 || !cfg.pipe || cfg.payload || cfg.work != Full ||
+                     cfg.waitLow || cfg.exposure || cfg.cache || cfg.stride != 1 || cfg.replay)) ||
       cfg.waitLow < 0 || cfg.exposure < 0 || (cfg.cache && cfg.cache < 128) ||
       cfg.stride < 1 || (cfg.replay && cfg.replay < 2) ||
       ((cfg.waitLow || cfg.exposure || cfg.cache || cfg.stride > 1 || cfg.replay) &&
@@ -801,8 +883,9 @@ void startRun() {
       (cfg.active && (!BENCH_WIFI_TIMING || cfg.active < 8 || cfg.mode != 8 ||
                       (cfg.powerSave != 1 && cfg.powerSave != 2))) ||
       cfg.batch < 1 || cfg.batch > cfg.depth ||
-      (cfg.batch > 1 && (cfg.mode != 8 || !cfg.pipe || cfg.work != Full ||
-                         (cfg.powerSave != 1 && cfg.powerSave != 2))) ||
+      (cfg.batch > 1 && (!cfg.pipe || cfg.work != Full ||
+                         (cfg.mode == 10 ? cfg.payload != Jpeg :
+                          cfg.mode != 8 || (cfg.powerSave != 1 && cfg.powerSave != 2)))) ||
       cfg.group < 1 || (cfg.group > 1 && (cfg.off != 3 || cfg.kbps || cfg.work == Standby ||
           (cfg.mode != 15 && cfg.mode != 8) ||
           (cfg.mode == 8 && cfg.work == Full && cfg.batch != cfg.group))) ||
@@ -813,7 +896,7 @@ void startRun() {
       (cfg.payload == Gray && cfg.mode != 15 && cfg.work == Full) ||
       (cfg.payload >= Dummy512 && (cfg.mode == 15 || cfg.work != Full)) ||
       (cfg.autoSleep && (!pmAvailable || cfg.work == Standby || cfg.cpu <= cfg.idle ||
-                         cfg.mic || !cfg.gate || (cfg.mode == 8 && !cfg.powerSave))) ||
+                         !cfg.gate || (cfg.mode == 8 && !cfg.powerSave))) ||
       cfg.pull < 0 || (cfg.pull && cfg.mode != 8) ||
       cfg.pipe < 0 || (cfg.pipe && (cfg.off != 3 || cfg.kbps || (cfg.mode != 8 && cfg.mode != 10))) ||
       (cfg.phy && (cfg.phy != 2 || !bleStream)) ||
@@ -844,9 +927,22 @@ void startRun() {
 }
 void status() {
   if (!authorized()) return;
-  static char buf[3000];
+  static char buf[4096];
+  const BleStats &link = run.link;
+  const BleLink &a = link.start, &b = link.end;
   int length = snprintf(buf, sizeof(buf),
-    "{\"protocol\":%u,\"revision\":9,\"build\":\"%s %s\",\"ota\":%s,\"slot\":\"%s\",\"psram\":%u,"
+    "{\"protocol\":%u,\"revision\":12,\"build\":\"%s %s\",\"ota\":%s,\"slot\":\"%s\",\"psram\":%u,"
+    "\"mic\":%d,\"apb\":%d,\"mic_samples\":%u,\"mic_errors\":%u,\"mic_overflows\":%u,\"mic_changing\":%u,"
+    "\"brel\":%d,\"bnoeval\":%d,\"ble_assess_available\":%s,\"ble_assess_init\":%d,"
+    "\"ble_releases\":%u,\"ble_busy_releases\":%u,\"ble_phy_attempts\":%d,"
+    "\"latency\":%d,\"btx\":%d,\"bsave\":%d,\"pace\":%d,\"fixed\":%d,"
+    "\"bpool\":%d,\"ble_alloc_failures\":%u,\"ble_start_octets\":%d,\"ble_tx_octets\":%d,"
+    "\"ble_params_rc\":%d,\"ble_attempts\":%d,\"ble_power_rc\":%d,"
+    "\"ble_chunks\":%u,\"ble_backoff_ms\":%u,\"ble_updates\":%u,"
+    "\"ble_start_units\":%d,\"ble_start_latency\":%d,\"ble_latency\":%d,"
+    "\"ble_start_timeout\":%d,\"ble_timeout\":%d,\"ble_start_level\":%d,\"ble_level\":%d,"
+    "\"ble_start_mtu\":%d,\"ble_start_tx_phy\":%d,\"ble_start_rx_phy\":%d,"
+    "\"ble_rssi_start\":%d,\"ble_rssi_end\":%d,"
     "\"waitlow\":%d,\"exposure\":%d,\"cache\":%d,\"stride\":%d,\"replay\":%d,"
     "\"lines\":%d,\"gain16\":%d,\"low_starts\":%u,\"low_ends\":%u,"
     "\"wait_us\":%llu,\"dma_us\":%llu,\"wait_max_us\":%u,\"long_wait\":[%u,%u,%u],"
@@ -866,6 +962,16 @@ void status() {
     "\"align_ms\":%u,\"stale\":%u,\"active_ms\":%u,\"cutoff\":%u,\"errors\":%u,\"missed\":%u,\"cycles\":%u,\"failure\":\"%s\"}",
     version, __DATE__, __TIME__, maintenance ? "true" : "false",
     esp_ota_get_running_partition()->label, (unsigned)ESP.getPsramSize(),
+    run.mic, run.apb, (unsigned)run.audio.samples, (unsigned)run.audio.errors,
+    (unsigned)run.audio.overflows, (unsigned)run.audio.changing,
+    run.ble.release, run.ble.noAssess, BENCH_BLE_ASSESS ? "true" : "false", link.assessInit,
+    (unsigned)link.releases, (unsigned)link.busyReleases, link.phyAttempts,
+    run.ble.latency, run.ble.txLevel, run.ble.sendSleep, run.ble.pace, run.fixed,
+    run.ble.large, (unsigned)link.allocFailures, a.txOctets, b.txOctets,
+    link.paramsRc, link.attempts, link.powerRc,
+    (unsigned)link.chunks, (unsigned)link.backoffMs, (unsigned)(b.updates - a.updates),
+    a.intervalUnits, a.latency, b.latency, a.timeout, b.timeout, a.txLevel, b.txLevel,
+    a.mtu, a.txPhy, a.rxPhy, a.rssi, b.rssi,
     run.waitLow, run.exposure, run.cache, run.stride, run.replay,
     run.lines, run.gain16, (unsigned)run.lowStarts, (unsigned)run.lowEnds,
     (unsigned long long)run.waitUs, (unsigned long long)run.dmaUs, (unsigned)run.waitMaxUs,
@@ -879,13 +985,13 @@ void status() {
     pmAvailable ? "true" : "false", run.autoSleep, (unsigned long long)run.sleepUs, run.work, run.payload,
     (unsigned)run.rejected, run.depth, run.gate, (unsigned)run.oversize, (unsigned)run.flows, (unsigned)run.validVectors,
     (unsigned long long)run.flowUs, (unsigned)run.maxFlowUs,
-    run.txPhy, run.rxPhy, run.phyRc, run.dleRc, (unsigned)run.connections,
+    b.txPhy, b.rxPhy, link.phyRc, link.dleRc, (unsigned)run.connections,
     (unsigned)run.queuePeak, (unsigned)run.queueDrops, (unsigned)run.queueWaitMs,
     (unsigned)run.id, run.mode, (unsigned)run.captured, (unsigned)run.sent,
-    (unsigned long long)run.bytes, (unsigned long long)(run.payload ? 0 : run.bytes),
+    (unsigned long long)run.bytes, (unsigned long long)(run.payload || run.fixed ? 0 : run.bytes),
     run.vsync, (unsigned)run.gateMs, run.hts, run.vts,
     (unsigned)run.idleMs, (unsigned)run.budgetSkipped, (unsigned)run.sleeps, (unsigned)run.ackErrors,
-    run.mtu, run.intervalUnits, (unsigned)run.retries, (unsigned)run.sendMs, (unsigned)run.maxSendMs,
+    b.mtu, b.intervalUnits, (unsigned)link.retries, (unsigned)run.sendMs, (unsigned)run.maxSendMs,
     (unsigned)run.alignMs, (unsigned)run.stale, (unsigned)run.activeMs, (unsigned)run.cutoff, (unsigned)run.errors, (unsigned)run.missed,
     (unsigned)run.cycles, run.failure);
   if (length < 0 || (size_t)length >= sizeof(buf)) api.send(500, "text/plain", "status overflow");

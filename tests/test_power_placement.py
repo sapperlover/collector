@@ -99,6 +99,44 @@ class PlacementTests(unittest.TestCase):
                 placement.cli()
             self.assertEqual([(c.args[1].name, *c.args[2:4]) for c in run.call_args_list], expected)
 
+    def test_bletx_position_and_formal_use_same_link(self):
+        with patch.object(placement, 'run_cases') as run, \
+                patch('builtins.input', side_effect=['r', '']), \
+                patch.object(sys, 'argv', ['placement', '--suite', 'bletx']), \
+                redirect_stdout(io.StringIO()):
+            placement.cli()
+        self.assertEqual([(c.args[1].name, *c.args[2:4]) for c in run.call_args_list],
+                         [('check-01', 1, 1), ('check-02', 1, 1), ('formal', 1, 12)])
+        rows = run.call_args.args[4]
+        self.assertEqual(rows, [dict(cfg, latency=15) for cfg in plan('bletx')])
+        self.assertEqual(placement.expected_received(rows[0]), 240)
+        self.assertIn('15 ms / latency 15', placement.describe(rows[0]))
+        self.assertIn('-12 dBm', placement.describe(rows[9]))
+        self.assertIn('大缓冲块', placement.describe(rows[11]))
+        self.assertIn('发送时允许省电', placement.describe(rows[11]))
+        failed = dict(device={'interval_units': 12}, jpeg_bytes_mean=None,
+                      max_gap_ms=None, issues=['ble_lost'])
+        self.assertIn('异常 ble_lost', placement.case_summary(rows[0], failed))
+
+    def test_ble_wake_and_candidate_forwarding(self):
+        for name, options in [('blewake', []), ('bleverify', ['--ble-no-assess', '--ble-release-cpu',
+                    '--ble-interval-ms', '30', '--ble-latency', '7', '--ble-central', 'hci'])]:
+            with patch.object(placement, 'run_cases') as run, patch('builtins.input', return_value=''), \
+                    patch.object(sys, 'argv', ['placement', '--suite', name, '--end-case', '4', *options]), \
+                    redirect_stdout(io.StringIO()):
+                placement.cli()
+            check, formal = run.call_args_list
+            self.assertEqual(check.args[2:4], (1, 1))
+            self.assertEqual(formal.args[2:4], (1, 4))
+            self.assertEqual(check.args[4], formal.args[4])
+            rows = formal.args[4]
+            self.assertIn('关闭本地信道评估', placement.describe(rows[1]))
+            if name == 'bleverify':
+                self.assertEqual((rows[1]['interval'], rows[1]['latency'], rows[1]['brel']), (30, 7, 1))
+                self.assertIn('hci', formal.args[0].command)
+            else:
+                self.assertIn('8192 B', placement.describe(rows[0]))
+
     def test_suite_cli_hints_and_directories(self):
         reference = plan('placement')[4]
         for extra, suite, count, hint in [
@@ -187,6 +225,10 @@ class PlacementTests(unittest.TestCase):
         scaling = plan('scaling')
         args = SimpleNamespace(interface='wlan0', mac='00:00:00:00:00:00', command=['bench'])
         cases = [
+            (plan('bletx')[0], '实收 240/240', False,
+             {'device': {'interval_units': 12, 'captured': 240, 'active_ms': 8676,
+                         'ble_rssi_start': -46, 'ble_rssi_end': -44},
+              'received': 240, 'jpeg_bytes_mean': 7334, 'max_gap_ms': 288}),
             (scaling[1], '拍摄 1 张（离线）', False,
              {'device': {'captured': 1, 'sleep_us': 30_000_000}, 'received': 0, 'issues': []}),
             (scaling[2], '拍摄 1 张（拍不传）', False,
@@ -197,7 +239,7 @@ class PlacementTests(unittest.TestCase):
         ]
         for cfg, expected, upload, row in cases:
             with self.subTest(mode=cfg['mode'], work=cfg['work']), TemporaryDirectory() as temp:
-                with patch.object(placement, 'record', return_value=None), \
+                with patch.object(placement, 'record', return_value=None) as monitor, \
                         patch.object(placement.subprocess, 'Popen',
                                      side_effect=lambda command, **kwargs: FakeProcess(command, row)), \
                         patch.object(placement, 'link_summary', return_value='LINK OK') as link, \
@@ -205,6 +247,13 @@ class PlacementTests(unittest.TestCase):
                     placement.run_cases(args, Path(temp)/'run', 1, 1, [cfg])
                 text = out.getvalue()
                 self.assertIn(expected, text)
+                if cfg['mode'] == 10:
+                    monitor.assert_not_called()
+                    link.assert_not_called()
+                    self.assertIn('-46 → -44 dBm', text)
+                    self.assertIn('7.33 kB/张', text)
+                    self.assertIn('36.1 ms/张', text)
+                    continue
                 if upload:
                     self.assertEqual(link.call_count, 1)
                     self.assertIn('LINK OK', text)

@@ -76,9 +76,10 @@ def metrics(row, recording, voltage):
     n = row.get('received')
     issues = list(row.get('issues', []))
     payload, work = cfg.get('payload', 0), cfg.get('work', 0)
+    fixed = cfg.get('fixed', 0)
     flows = dev.get('flows', 0)
     result = dict(case=row.get('case'), suite=row.get('suite'), time=row['time'], mode=f'B{mode}',
-                  work=WORK[work], payload=PAYLOAD[payload], build=dev.get('build'),
+                  work=WORK[work], payload='fixed' if fixed else PAYLOAD[payload], build=dev.get('build'),
                   depth=cfg.get('depth', 4) if cfg.get('pipe') else 0, oversize=dev.get('oversize'),
                   gate_xclk=cfg.get('gate', 0), auto_sleep=cfg.get('pm', 0),
                   active=cfg.get('active', dev.get('active', 0)),
@@ -114,15 +115,48 @@ def metrics(row, recording, voltage):
                   ble_actual_ms=(dev.get('interval_units',0)*1.25 or None),
                   align_ms=dev.get('align_ms',0), ble_retries=dev.get('ble_retries'), send_ms=dev.get('send_ms'),
                   max_send_ms=dev.get('max_send_ms'), stale=dev.get('stale'), active_ms=dev.get('active_ms'),
-                  target_capture_fps=1000/cfg['period'] if mode in (8,10,15) and work != 1 else None,
-                  quality=cfg['quality'], seconds=cfg['seconds'], mic=cfg['mic'], tx_dBm=cfg['tx']/4,
+                  target_capture_fps=1000/cfg['period'] if mode in (8,10,15) and work not in (1,3,4) else None,
+                  quality=cfg['quality'], seconds=cfg['seconds'], mic=cfg['mic'],
+                  tx_dBm=None if mode in BLE else cfg['tx']/4,
                   target_sensor_fps=cfg.get('sensor',0)/1000 or None,
                   target_send_fps=1000/cfg['period'] if mode in {7,8,9,10,12,14} and not work else None,
                   budget_kbps=cfg.get('kbps',0), sensor_fps=row.get('sensor_fps'),
                   read_fps=row.get('read_fps'), receive_fps=row.get('receive_fps'),
-                  received=n, jpeg_bytes=None if payload else row.get('received_bytes'), jpeg_bytes_mean=row.get('jpeg_bytes_mean'),
-                  jpeg_kbps=None if payload else 1000*row.get('jpeg_mbps',0), budget_skipped=dev.get('budget_skipped'),
+                  received=n, jpeg_bytes=None if payload or fixed else row.get('received_bytes'), jpeg_bytes_mean=row.get('jpeg_bytes_mean'),
+                  jpeg_kbps=None if payload or fixed else 1000*row.get('jpeg_mbps',0), budget_skipped=dev.get('budget_skipped'),
                   missed=dev.get('missed'), ack_ms=row.get('ack_ms'), issues='|'.join(issues))
+    result['fixed_bytes'] = fixed or None
+    result['apb_lock'] = cfg.get('apb', 0)
+    if cfg.get('pm') and cfg.get('mic') and 'mic_samples' in dev:
+        result['mic_rate_hz'] = dev['mic_samples'] / cfg['seconds']
+        for key in ('mic_samples', 'mic_errors', 'mic_overflows', 'mic_changing'):
+            result[key] = dev.get(key)
+    if mode == 10 and dev.get('revision', 0) >= 10:
+        for key in ('ble_arrival_p95_ms', 'ble_arrival_max_ms', 'ble_arrival_after_250'):
+            result[key] = row.get(key)
+        if dev.get('revision', 0) >= 11:
+            result.update(ble_no_assess=cfg.get('bnoeval', 0), ble_release_cpu=cfg.get('brel', 0))
+            for key in ('ble_assess_init', 'ble_releases', 'ble_busy_releases', 'ble_phy_attempts'):
+                result[key] = dev.get(key)
+        def dbm(level):
+            return 3 * level - 24 if level is not None and 0 <= level <= 14 else (20 if level == 15 else None)
+        result.update(ble_target_latency=cfg.get('latency', 0) if cfg.get('interval') else None,
+                      ble_start_ms=dev.get('ble_start_units', 0)*1.25 or None,
+                      ble_target_dBm=dbm(cfg.get('btx') or None),
+                      ble_start_dBm=dbm(dev.get('ble_start_level')) if dev.get('ble_start_units') else None,
+                      ble_actual_dBm=dbm(dev.get('ble_level')) if dev.get('interval_units') else None,
+                      ble_send_sleep=cfg.get('bsave', 0), ble_pace=cfg.get('pace', 0),
+                      ble_large_mbuf=cfg.get('bpool', 0), ble_alloc_failures=dev.get('ble_alloc_failures'),
+                      ble_start_octets=dev.get('ble_start_octets') or None,
+                      ble_tx_octets=dev.get('ble_tx_octets') or None,
+                      ble_central=row.get('ble_central', {}).get('method', 'off'),
+                      ble_timeout_ms=dev.get('ble_timeout', 0)*10 or None)
+        for key in ('ble_start_latency', 'ble_latency', 'ble_params_rc', 'ble_attempts',
+                    'ble_power_rc', 'ble_updates', 'ble_chunks', 'ble_backoff_ms',
+                    'ble_start_tx_phy', 'ble_start_rx_phy', 'ble_start_mtu'):
+            result[key] = dev.get(key)
+        for key in ('ble_rssi_start', 'ble_rssi_end'):
+            result[key] = dev.get(key) if dev.get(key) != 127 else None
     stride = cfg.get('stride', 1)
     if stride > 1:
         result['target_send_fps'] = 1000 / cfg['period'] / stride
@@ -137,11 +171,11 @@ def metrics(row, recording, voltage):
     for i, n in enumerate(dev.get('long_wait', []), 1):
         result[f'long_wait_phase{i}'] = n
     if dev.get('captured') and dev.get('wait_us'):
-        n = dev['captured']
-        result.update(wait_ms_mean=dev['wait_us']/n/1000, dma_ms_mean=dev['dma_us']/n/1000,
-                      capture_bytes_mean=dev['capture_bytes']/n,
+        captures = dev['captured']
+        result.update(wait_ms_mean=dev['wait_us']/captures/1000, dma_ms_mean=dev['dma_us']/captures/1000,
+                      capture_bytes_mean=dev['capture_bytes']/captures,
                       history_span_s=max(0, dev['cached'] - 1)*cfg['period']/1000,
-                      cache_us_frame=dev['cache_us']/n)
+                      cache_us_frame=dev['cache_us']/captures)
     if 'device' not in row:
         result['issues'] = result['issues'] or 'missing_result'
         return result
